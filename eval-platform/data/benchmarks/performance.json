@@ -1,18 +1,15 @@
 {
-  "title": "性能基准内置标注集（示例）",
-  "description": "10 条解析/自查/测算耗时与目标值，用于 P50/P95 与达标率评测。",
+  "title": "性能基准（2026-12-10 实测）",
+  "description": "真实招标文件 115 页 / 102,707 字 / 4,400 切片 / 769 条要求；规则与 RAG 路径（关闭 LLM），P50/P95 与达标率评测。",
   "metric_type": "performance",
-  "source": "builtin_demo",
+  "source": "benchmark_performance_20261210",
   "records": [
-    {"stage": "parse", "duration_ms": 420000, "target_ms": 480000},
-    {"stage": "parse", "duration_ms": 390000, "target_ms": 480000},
-    {"stage": "parse", "duration_ms": 510000, "target_ms": 480000},
-    {"stage": "check", "duration_ms": 260000, "target_ms": 300000},
-    {"stage": "check", "duration_ms": 280000, "target_ms": 300000},
-    {"stage": "check", "duration_ms": 320000, "target_ms": 300000},
-    {"stage": "score", "duration_ms": 150000, "target_ms": 180000},
-    {"stage": "score", "duration_ms": 165000, "target_ms": 180000},
-    {"stage": "score", "duration_ms": 175000, "target_ms": 180000},
-    {"stage": "score", "duration_ms": 190000, "target_ms": 180000}
+    {"stage": "parse", "duration_ms": 1278.2, "target_ms": 480000},
+    {"stage": "parse", "duration_ms": 330.4, "target_ms": 480000},
+    {"stage": "parse", "duration_ms": 299.1, "target_ms": 480000},
+    {"stage": "parse", "duration_ms": 329.3, "target_ms": 480000},
+    {"stage": "parse", "duration_ms": 332.7, "target_ms": 480000},
+    {"stage": "check", "duration_ms": 7948.8, "target_ms": 300000},
+    {"stage": "score", "duration_ms": 21.6, "target_ms": 180000}
   ]
 }

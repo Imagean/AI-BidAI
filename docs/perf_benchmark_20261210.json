@@ -1,0 +1,64 @@
+{
+  "environment": {
+    "platform": "win32",
+    "python": "3.12.13",
+    "database": "临时 SQLite",
+    "llm": "关闭（规则/RAG 路径）",
+    "chroma": "Ephemeral + HashEmbedding"
+  },
+  "facts": {
+    "pdf": "广东省中医院住院病历AI生成系统、内外网服务器扩容、内外网服务器安全系统维保及天眼流量威胁监测与分析系统维保服务项目招标文件（2026120903）.pdf",
+    "pdf_mb": 0.63,
+    "parse_runs": [
+      1278.2,
+      330.4,
+      299.1,
+      329.3,
+      332.7
+    ],
+    "chunks": 4400,
+    "pages": 115,
+    "chars": 102707,
+    "requirements": 769,
+    "check_response": {
+      "mode": "rules",
+      "total": 769,
+      "pass": 0,
+      "partial": 0,
+      "fail": 7,
+      "insufficient": 762
+    },
+    "check_progress": {
+      "status": "done",
+      "total": 769,
+      "done": 769,
+      "pass": 0,
+      "partial": 0,
+      "fail": 7,
+      "insufficient": 762
+    },
+    "precheck_items": 5,
+    "score_items": 4,
+    "score_total": 8.4,
+    "drafts": 1,
+    "preview_pages": 3,
+    "docx_kb": 36.2,
+    "async_job_status": "success"
+  },
+  "metrics_ms": {
+    "upload": 15.4,
+    "parse_median": 330.4,
+    "parse_min": 299.1,
+    "parse_max": 1278.2,
+    "extract": 2443.3,
+    "check": 7948.8,
+    "precheck": 14.1,
+    "score_model": 17.3,
+    "score_calc": 21.6,
+    "drafts": 19.2,
+    "preview": 6.2,
+    "export_docx": 242.1,
+    "async_enqueue": 8.5,
+    "async_execute": 294.8
+  }
+}

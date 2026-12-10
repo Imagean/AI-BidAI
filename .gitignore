@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.pyc
+*.db
+.pytest_cache/
+.venv/
+
+# Node
+node_modules/
+dist/
+
+# 环境与密钥
+.env
+*.env.local
+
+# IDE
+.idea/
+.vscode/
+
+# 运行产物
+bid-app/storage/
+bid-app/chroma_data/
+*.log
+.DS_Store
+
+# 训练产物与临时导出（体积大，不入库）
+training/output/
+training/*.zip
+data-platform/storage/
+/v4_judge_*.json

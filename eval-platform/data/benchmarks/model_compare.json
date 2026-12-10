@@ -1,0 +1,28 @@
+{
+  "title": "模型对比内置标注集（示例）",
+  "description": "基座 vs 微调模型在同一批判定样本上的一致率对比。",
+  "metric_type": "model_compare",
+  "source": "builtin_demo",
+  "records": [
+    {"model": "base", "expected": "pass", "actual": "pass"},
+    {"model": "base", "expected": "partial", "actual": "partial"},
+    {"model": "base", "expected": "fail", "actual": "pass"},
+    {"model": "base", "expected": "insufficient", "actual": "insufficient"},
+    {"model": "base", "expected": "pass", "actual": "pass"},
+    {"model": "base", "expected": "fail", "actual": "partial"},
+    {"model": "base", "expected": "partial", "actual": "partial"},
+    {"model": "base", "expected": "insufficient", "actual": "insufficient"},
+    {"model": "base", "expected": "pass", "actual": "pass"},
+    {"model": "base", "expected": "fail", "actual": "fail"},
+    {"model": "ft", "expected": "pass", "actual": "pass"},
+    {"model": "ft", "expected": "partial", "actual": "partial"},
+    {"model": "ft", "expected": "fail", "actual": "fail"},
+    {"model": "ft", "expected": "insufficient", "actual": "insufficient"},
+    {"model": "ft", "expected": "pass", "actual": "pass"},
+    {"model": "ft", "expected": "fail", "actual": "fail"},
+    {"model": "ft", "expected": "partial", "actual": "partial"},
+    {"model": "ft", "expected": "insufficient", "actual": "insufficient"},
+    {"model": "ft", "expected": "pass", "actual": "pass"},
+    {"model": "ft", "expected": "fail", "actual": "fail"}
+  ]
+}

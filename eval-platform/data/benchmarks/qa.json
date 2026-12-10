@@ -1,0 +1,18 @@
+{
+  "title": "法规问答内置标注集（示例）",
+  "description": "10 条法规/条款问答的期望来源与检索 Top-5 来源，用于 Hit@5 与引用忠实度评测。",
+  "metric_type": "qa",
+  "source": "builtin_demo",
+  "records": [
+    {"expected_sources": ["招标投标法-第十八条"], "retrieved_sources": ["招标投标法-第十八条", "实施条例-第五十一条"], "answer_cited": true},
+    {"expected_sources": ["实施条例-第五十一条"], "retrieved_sources": ["实施条例-第五十一条"], "answer_cited": true},
+    {"expected_sources": ["政府采购法-第二十二条"], "retrieved_sources": ["政府采购法-第二十二条", "政府采购法-第二十三条"], "answer_cited": true},
+    {"expected_sources": ["招标投标法-第三十三条"], "retrieved_sources": ["招标投标法-第三十三条"], "answer_cited": true},
+    {"expected_sources": ["实施条例-第二十六条"], "retrieved_sources": ["实施条例-第二十六条", "招标投标法-第十八条"], "answer_cited": true},
+    {"expected_sources": ["政府采购法-第三十八条"], "retrieved_sources": ["政府采购法-第三十八条"], "answer_cited": true},
+    {"expected_sources": ["招标投标法-第二十六条"], "retrieved_sources": ["招标投标法-第二十六条", "实施条例-第五十一条"], "answer_cited": true},
+    {"expected_sources": ["实施条例-第三十四条"], "retrieved_sources": ["实施条例-第三十四条"], "answer_cited": true},
+    {"expected_sources": ["政府采购法-第七十七条"], "retrieved_sources": ["政府采购法-第二十二条"], "answer_cited": false},
+    {"expected_sources": ["招标投标法-第四十六条"], "retrieved_sources": ["招标投标法-第三十三条"], "answer_cited": false}
+  ]
+}

@@ -1,0 +1,65 @@
+{
+  "eval_file": "C:\\Users\\Administrator\\Desktop\\实战项目\\AI招投标助手\\data\\eval\\v4_judge_eval.jsonl",
+  "adapter": "qwen25-7b-bidstyle-lora-v3",
+  "results": [
+    {
+      "tag": "ft(qwen25-7b-bidstyle-lora-v3)",
+      "total": 120,
+      "correct": 111,
+      "agreement": 0.925,
+      "parsed_total": 120,
+      "parsed_correct": 111,
+      "parsed_agreement": 0.925,
+      "invalid": 0,
+      "per_category": {
+        "qualification": {
+          "total": 20,
+          "correct": 19,
+          "agreement": 0.95
+        },
+        "performance": {
+          "total": 20,
+          "correct": 19,
+          "agreement": 0.95
+        },
+        "finance": {
+          "total": 20,
+          "correct": 20,
+          "agreement": 1.0
+        },
+        "tech": {
+          "total": 20,
+          "correct": 19,
+          "agreement": 0.95
+        },
+        "score": {
+          "total": 20,
+          "correct": 14,
+          "agreement": 0.7
+        },
+        "formal": {
+          "total": 20,
+          "correct": 20,
+          "agreement": 1.0
+        }
+      },
+      "confusion": {
+        "pass": {
+          "pass": 29,
+          "insufficient": 7
+        },
+        "partial": {
+          "partial": 36
+        },
+        "insufficient": {
+          "insufficient": 35,
+          "pass": 1
+        },
+        "fail": {
+          "fail": 11,
+          "partial": 1
+        }
+      }
+    }
+  ]
+}

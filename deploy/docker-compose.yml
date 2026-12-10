@@ -1,0 +1,152 @@
+services:
+  mysql:
+    image: mysql:8.4
+    container_name: bidai-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:?请在 .env 中设置 MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: bidai
+      TZ: Asia/Shanghai
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./mysql/init:/docker-entrypoint-initdb.d:ro
+    command: --character-set-server=utf8mb4 --collation-server=utf8mb4_unicode_ci
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -p$$MYSQL_ROOT_PASSWORD"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    container_name: bidai-redis
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  chroma:
+    image: chromadb/chroma:latest
+    container_name: bidai-chroma
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    volumes:
+      - chroma_data:/chroma/chroma
+    environment:
+      - IS_PERSISTENT=TRUE
+      - ANONYMIZED_TELEMETRY=FALSE
+
+  n8n:
+    image: n8nio/n8n:latest
+    container_name: bidai-n8n
+    restart: unless-stopped
+    ports:
+      - "5678:5678"
+    environment:
+      - GENERIC_TIMEZONE=Asia/Shanghai
+      - TZ=Asia/Shanghai
+    volumes:
+      - n8n_data:/home/node/.n8n
+
+  bid-app:
+    build:
+      context: ../bid-app
+    container_name: bidai-app
+    restart: unless-stopped
+    ports:
+      - "8001:8000"
+    environment:
+      DATABASE_URL: mysql+pymysql://root:${MYSQL_ROOT_PASSWORD}@mysql:3306/bidai?charset=utf8mb4
+      REDIS_URL: redis://redis:6379/0
+      CHROMA_URL: http://chroma:8000
+      LLM_GATEWAY_URL: http://model-gateway:8000/llm/chat
+      JWT_SECRET: ${JWT_SECRET:?请在 .env 中设置 JWT_SECRET}
+      SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:?请在 .env 中设置 SEED_ADMIN_PASSWORD}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080}
+      APP_ENV: prod
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # 异步任务 worker：可水平扩容（docker compose up -d --scale bid-worker=3）
+  bid-worker:
+    build:
+      context: ../bid-app
+    command: ["python", "-m", "app.worker"]
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: mysql+pymysql://root:${MYSQL_ROOT_PASSWORD}@mysql:3306/bidai?charset=utf8mb4
+      REDIS_URL: redis://redis:6379/0
+      CHROMA_URL: http://chroma:8000
+      LLM_GATEWAY_URL: http://model-gateway:8000/llm/chat
+      JWT_SECRET: ${JWT_SECRET:?请在 .env 中设置 JWT_SECRET}
+      SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:?请在 .env 中设置 SEED_ADMIN_PASSWORD}
+      APP_ENV: prod
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+  data-platform:
+    build:
+      context: ../data-platform
+    container_name: bidai-data
+    restart: unless-stopped
+    ports:
+      - "8002:8000"
+    environment:
+      DATABASE_URL: mysql+pymysql://root:${MYSQL_ROOT_PASSWORD}@mysql:3306/bidai?charset=utf8mb4
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+  eval-platform:
+    build:
+      context: ../eval-platform
+    container_name: bidai-eval
+    restart: unless-stopped
+    ports:
+      - "8003:8000"
+    environment:
+      DATABASE_URL: mysql+pymysql://root:${MYSQL_ROOT_PASSWORD}@mysql:3306/bidai?charset=utf8mb4
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+  model-gateway:
+    build:
+      context: ../model-gateway
+    container_name: bidai-gateway
+    restart: unless-stopped
+    ports:
+      - "8004:8000"
+    environment:
+      APP_ENV: prod
+      # LLM API Key 通过 .env 注入，勿提交仓库
+      # LLM_API_KEY: ${LLM_API_KEY}
+
+  web:
+    build:
+      context: ../web
+    container_name: bidai-web
+    restart: unless-stopped
+    ports:
+      - "8080:80"
+    depends_on:
+      - bid-app
+
+volumes:
+  mysql_data:
+  redis_data:
+  chroma_data:
+  n8n_data:

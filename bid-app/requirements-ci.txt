@@ -1,0 +1,21 @@
+# CI 专用轻量依赖：不包含 sentence-transformers / easyocr 等重型可选依赖
+# 这些模块在应用内为惰性导入，缺失时自动降级（HashEmbedding / 跳过 OCR）
+fastapi>=0.115
+uvicorn[standard]>=0.30
+sqlalchemy>=2.0
+pydantic>=2.7
+pydantic-settings>=2.2
+python-jose[cryptography]>=3.3
+passlib[bcrypt]>=1.7
+pymysql>=1.1
+cryptography>=42
+python-multipart>=0.0.9
+openpyxl>=3.1
+httpx>=0.27
+PyMuPDF>=1.24
+python-docx>=1.1
+pytest>=8
+alembic>=1.13
+langgraph>=1.0
+mcp>=1.9
+chromadb>=1.0

@@ -1,0 +1,13 @@
+fastapi>=0.115
+uvicorn[standard]>=0.30
+sqlalchemy>=2.0
+pydantic>=2.7
+pydantic-settings>=2.2
+pymysql>=1.1
+celery>=5.4
+python-multipart>=0.0.9
+beautifulsoup4>=4.12
+openpyxl>=3.1
+pymupdf>=1.24
+python-docx>=1.1
+pytest>=8.0

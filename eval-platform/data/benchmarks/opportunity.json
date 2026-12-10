@@ -1,0 +1,19 @@
+{
+  "title": "商机匹配内置标注集（示例）",
+  "description": "10 条公告的人工/示例标注：是否值得投标 + 模型匹配分，用于 Top-K 命中率评测。",
+  "metric_type": "opportunity",
+  "source": "builtin_demo",
+  "top_k": 5,
+  "records": [
+    {"title": "某市政务云平台运维服务采购", "expected_worthy": true, "predicted_score": 92},
+    {"title": "某区医院信息系统升级改造", "expected_worthy": true, "predicted_score": 88},
+    {"title": "某单位办公家具批量采购", "expected_worthy": false, "predicted_score": 85},
+    {"title": "某局数据治理与共享平台建设", "expected_worthy": true, "predicted_score": 80},
+    {"title": "某校智慧校园一卡通项目", "expected_worthy": true, "predicted_score": 75},
+    {"title": "某街道绿化养护服务", "expected_worthy": false, "predicted_score": 70},
+    {"title": "某集团财务共享系统实施", "expected_worthy": true, "predicted_score": 65},
+    {"title": "某单位食堂食材配送", "expected_worthy": false, "predicted_score": 60},
+    {"title": "某局档案数字化加工", "expected_worthy": false, "predicted_score": 55},
+    {"title": "某医院被服洗涤服务", "expected_worthy": false, "predicted_score": 50}
+  ]
+}

@@ -1,0 +1,9 @@
+fastapi>=0.115
+uvicorn[standard]>=0.30
+pydantic>=2.7
+pydantic-settings>=2.2
+httpx>=0.27
+sqlalchemy>=2.0
+# LLM 调用直接用 httpx 走 OpenAI 兼容协议（/chat/completions、/embeddings），无需 openai SDK
+# openai>=1.30  # 可选：以 OpenAI 官方 SDK 调用 vLLM/Ollama 与 LLM API
+pytest>=8.0

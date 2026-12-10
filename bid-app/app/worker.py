@@ -1,0 +1,95 @@
+"""异步任务 worker：可启动多个进程并行消费数据库队列。
+
+用法：
+    python -m app.worker            # 持续轮询
+    python -m app.worker --once     # 只处理一条（测试/运维）
+    python -m app.worker --poll 0.5 # 自定义轮询间隔（秒）
+"""
+import argparse
+import logging
+import os
+import signal
+import socket
+import sys
+import time
+
+from app.tasks import queue
+from app.tasks.handlers import HANDLERS
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+logger = logging.getLogger("bid-worker")
+
+_STOP = False
+
+
+def _handle_signal(signum, frame):  # noqa: ARG001
+    global _STOP
+    _STOP = True
+
+
+def process_one(worker_id: str) -> int | None:
+    """领取并执行一条任务，返回任务 ID；队列为空返回 None。"""
+    job = queue.claim_next(worker_id)
+    if job is None:
+        return None
+    job_id, task_type, payload = job["id"], job["task_type"], job.get("payload") or {}
+    handler = HANDLERS.get(task_type)
+    logger.info("领取任务 #%s %s（第 %s 次尝试）", job_id, task_type, job["attempts"])
+    try:
+        if handler is None:
+            raise ValueError(f"未注册的任务类型：{task_type}")
+        result = handler(payload)
+        queue.complete(job_id, result)
+        logger.info("任务 #%s 执行成功", job_id)
+    except Exception as exc:  # noqa: BLE001 任务失败进入重试/失败状态
+        final_status = queue.fail_or_retry(job_id, str(exc))
+        logger.warning("任务 #%s 执行失败（%s）：%s", job_id, final_status, exc)
+    return job_id
+
+
+def ensure_schema() -> None:
+    """worker 可能先于 API 启动：与 API 使用同一套 Alembic 迁移逻辑。"""
+    from app.main import init_schema
+    from app.models import bidding, job, tender, user  # noqa: F401 注册全部模型
+
+    init_schema()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="智标 BidAI 异步任务 worker")
+    parser.add_argument("--once", action="store_true", help="只处理一条任务后退出")
+    parser.add_argument("--poll", type=float, default=1.0, help="轮询间隔秒数")
+    args = parser.parse_args()
+
+    ensure_schema()
+    worker_id = f"{socket.gethostname()}-{os.getpid()}"
+    signal.signal(signal.SIGINT, _handle_signal)
+    signal.signal(signal.SIGTERM, _handle_signal)
+    logger.info("worker 启动：%s", worker_id)
+
+    if args.once:
+        queue.reclaim_stale()
+        handled = process_one(worker_id)
+        logger.info("处理任务：%s", handled)
+        return
+
+    reclaimed = queue.reclaim_stale()
+    if reclaimed:
+        logger.info("启动时回收僵尸任务 %s 条", reclaimed)
+    last_reclaim = time.time()
+    while not _STOP:
+        if time.time() - last_reclaim > 60:
+            queue.reclaim_stale()
+            last_reclaim = time.time()
+        try:
+            handled = process_one(worker_id)
+        except Exception as exc:  # noqa: BLE001 数据库短暂不可用不应导致 worker 退出
+            logger.warning("领取任务异常，稍后重试：%s", exc)
+            handled = None
+        if handled is None:
+            time.sleep(max(0.1, args.poll))
+    logger.info("worker 退出：%s", worker_id)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,18 @@
+{
+  "title": "性能基准内置标注集（示例）",
+  "description": "10 条解析/自查/测算耗时与目标值，用于 P50/P95 与达标率评测。",
+  "metric_type": "performance",
+  "source": "builtin_demo",
+  "records": [
+    {"stage": "parse", "duration_ms": 420000, "target_ms": 480000},
+    {"stage": "parse", "duration_ms": 390000, "target_ms": 480000},
+    {"stage": "parse", "duration_ms": 510000, "target_ms": 480000},
+    {"stage": "check", "duration_ms": 260000, "target_ms": 300000},
+    {"stage": "check", "duration_ms": 280000, "target_ms": 300000},
+    {"stage": "check", "duration_ms": 320000, "target_ms": 300000},
+    {"stage": "score", "duration_ms": 150000, "target_ms": 180000},
+    {"stage": "score", "duration_ms": 165000, "target_ms": 180000},
+    {"stage": "score", "duration_ms": 175000, "target_ms": 180000},
+    {"stage": "score", "duration_ms": 190000, "target_ms": 180000}
+  ]
+}

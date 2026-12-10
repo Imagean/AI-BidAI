@@ -1,0 +1,28 @@
+{
+  "eval_file": "C:\\Users\\Administrator\\Desktop\\实战项目\\AI招投标助手\\data\\eval\\v4_judge_eval.jsonl",
+  "adapter": "qwen25-7b-bidstyle-lora-v3",
+  "results": [
+    {
+      "tag": "ft(qwen25-7b-bidstyle-lora-v3)",
+      "total": 1,
+      "correct": 1,
+      "agreement": 1.0,
+      "parsed_total": 1,
+      "parsed_correct": 1,
+      "parsed_agreement": 1.0,
+      "invalid": 0,
+      "per_category": {
+        "qualification": {
+          "total": 1,
+          "correct": 1,
+          "agreement": 1.0
+        }
+      },
+      "confusion": {
+        "pass": {
+          "pass": 1
+        }
+      }
+    }
+  ]
+}

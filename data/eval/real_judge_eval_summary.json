@@ -1,0 +1,23 @@
+{
+  "labeled": 0,
+  "by_category": {
+    "qualification": 0,
+    "performance": 0,
+    "finance": 0,
+    "tech": 0,
+    "score": 0,
+    "formal": 0
+  },
+  "by_verdict": {},
+  "errors": [],
+  "missing": [
+    "总标注 0/100",
+    "qualification 0/10",
+    "performance 0/10",
+    "finance 0/10",
+    "tech 0/10",
+    "score 0/10",
+    "formal 0/10"
+  ],
+  "ready": false
+}

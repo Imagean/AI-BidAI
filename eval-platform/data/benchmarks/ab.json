@@ -1,0 +1,18 @@
+{
+  "title": "Prompt/方案 A-B 内置标注集（示例）",
+  "description": "A/B 两版判定 Prompt 的一致率指标，用于方案对比与择优。",
+  "metric_type": "ab",
+  "source": "builtin_demo",
+  "records": [
+    {"variant": "A", "metric": 0.86},
+    {"variant": "A", "metric": 0.84},
+    {"variant": "A", "metric": 0.88},
+    {"variant": "A", "metric": 0.82},
+    {"variant": "A", "metric": 0.85},
+    {"variant": "B", "metric": 0.72},
+    {"variant": "B", "metric": 0.75},
+    {"variant": "B", "metric": 0.70},
+    {"variant": "B", "metric": 0.74},
+    {"variant": "B", "metric": 0.71}
+  ]
+}

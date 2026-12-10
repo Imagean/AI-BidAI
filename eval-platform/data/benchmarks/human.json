@@ -1,0 +1,18 @@
+{
+  "title": "人工评分内置标注集（示例）",
+  "description": "10 条投标专员复核评分，用于人工评分回流与平均得分率统计。",
+  "metric_type": "human",
+  "source": "builtin_demo",
+  "records": [
+    {"score": 86, "max_score": 100, "reviewer": "reviewer-A"},
+    {"score": 78, "max_score": 100, "reviewer": "reviewer-A"},
+    {"score": 91, "max_score": 100, "reviewer": "reviewer-B"},
+    {"score": 45, "max_score": 50, "reviewer": "reviewer-B"},
+    {"score": 38, "max_score": 50, "reviewer": "reviewer-A"},
+    {"score": 82, "max_score": 100, "reviewer": "reviewer-C"},
+    {"score": 47, "max_score": 50, "reviewer": "reviewer-C"},
+    {"score": 74, "max_score": 100, "reviewer": "reviewer-B"},
+    {"score": 88, "max_score": 100, "reviewer": "reviewer-A"},
+    {"score": 41, "max_score": 50, "reviewer": "reviewer-C"}
+  ]
+}

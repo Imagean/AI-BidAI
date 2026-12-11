@@ -140,6 +140,8 @@ python scripts/start_all.py --stop       # 停止全部服务
 # 本地 Chroma（不启动则 RAG 自动降级）
 chroma run --path ./bid-app/chroma_data
 # Redis 仅预留给后续 Celery，可暂不启动
+# CCGP 出口 IP 被频控时，可为 data-platform 配置代理
+$env:CRAWLER_PROXY = "http://127.0.0.1:7890"
 ```
 
 ### 4.5 初始化演示数据（可选）
@@ -149,6 +151,8 @@ chroma run --path ./bid-app/chroma_data
 python scripts/seed_demo_company.py
 # 将 data/real/tender_texts 中的真实招标文本重建为 DOCX 并导入（默认导入全部并解析）
 python scripts/import_real_tenders.py
+# 采集 CCGP 公开中标公告，写入竞对分析（需可访问外网）
+python scripts/collect_award_records.py --pages 2 --limit 20
 ```
 
 ---

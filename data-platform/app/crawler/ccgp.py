@@ -10,6 +10,7 @@ from datetime import datetime
 import httpx
 from bs4 import BeautifulSoup
 
+from app.core.config import get_settings
 from app.crawler.base import (
     BaseAdapter,
     CrawledItem,
@@ -26,6 +27,9 @@ _HEADERS = {
     "User-Agent": DEFAULT_UA,
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    "Accept-Encoding": "gzip, deflate",
+    "Connection": "keep-alive",
+    "Upgrade-Insecure-Requests": "1",
     "Referer": "http://www.ccgp.gov.cn/",
 }
 
@@ -42,11 +46,26 @@ class CcgpAdapter(BaseAdapter):
         self._warmed = False
 
     def _get_client(self, timeout: float) -> httpx.Client:
-        """复用会话并预热首页，规避 search 子域的频控校验页。"""
+        """复用会话并预热首页；强制 IPv4/可选代理，预热失败不阻断搜索。"""
+        settings = get_settings()
         if self._client is None:
-            self._client = httpx.Client(headers=_HEADERS, follow_redirects=True)
+            transport = httpx.HTTPTransport(
+                local_address="0.0.0.0" if settings.CRAWLER_FORCE_IPV4 else None,
+                proxy=settings.CRAWLER_PROXY or None,
+                retries=1,
+            )
+            self._client = httpx.Client(
+                headers=_HEADERS,
+                follow_redirects=True,
+                trust_env=False,
+                transport=transport,
+            )
         if not self._warmed:
-            self._client.get(self.base_url + "/", timeout=timeout)
+            try:
+                # 首页可能返回 403/WAF，仅用于建立会话；失败不应导致搜索直接超时
+                self._client.get(self.base_url + "/", timeout=min(timeout, 5.0))
+            except Exception:  # noqa: BLE001 预热失败继续尝试搜索
+                pass
             self._warmed = True
         return self._client
 
@@ -71,9 +90,11 @@ class CcgpAdapter(BaseAdapter):
         resp = self._get_client(timeout).get(url, params=params, timeout=timeout)
         resp.raise_for_status()
         if "频繁访问" in resp.text:
+            self._warmed = False
             raise RuntimeError(
-                "中国政府采购网返回反爬校验页（触发频控）。请稍后重试、降低抓取频率，"
-                "或改用「自定义列表页」数据源 / 浏览器下载Excel后用公告导入功能。"
+                "中国政府采购网返回反爬校验页（当前出口 IP 访问过于频繁）。"
+                "请等待一段时间后重试、降低抓取频率，或配置 CRAWLER_PROXY 更换出口 IP；"
+                "也可改用「自定义列表页」数据源 / 浏览器下载 Excel 后用公告导入功能。"
             )
         return self.parse_html(resp.text)
 
@@ -101,7 +122,12 @@ class CcgpAdapter(BaseAdapter):
                 continue
             text = li.get_text(" ", strip=True) if li.name == "li" else ""
             m = _DATE_RE.search(text)
-            publish_date = datetime.strptime(m.group(1), "%Y-%m-%d").date() if m else None
+            publish_date = None
+            if m:
+                try:
+                    publish_date = datetime.strptime(m.group(1), "%Y-%m-%d").date()
+                except ValueError:
+                    publish_date = None
             r = _REGION_RE.search(text)
             items.append(
                 CrawledItem(

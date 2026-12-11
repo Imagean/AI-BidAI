@@ -20,6 +20,8 @@ dist/
 # 运行产物
 bid-app/storage/
 bid-app/chroma_data/
+logs/
+.run/
 *.log
 .DS_Store
 

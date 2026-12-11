@@ -1,6 +1,7 @@
 <template>
   <el-container class="layout">
-    <el-aside width="220px" class="aside">
+    <div v-if="isMobile && drawerOpen" class="mask" @click="drawerOpen = false" />
+    <el-aside width="220px" class="aside" :class="{ open: drawerOpen }">
       <div class="logo">智标 BidAI</div>
       <el-menu :default-active="$route.path" router background-color="#1d2530" text-color="#a7b1c2" active-text-color="#ffffff">
         <el-menu-item index="/dashboard">工作台</el-menu-item>
@@ -36,7 +37,10 @@
     </el-aside>
     <el-container>
       <el-header class="header">
-        <div>{{ $route.meta.title || '' }}</div>
+        <div class="header-left">
+          <el-button v-if="isMobile" text class="menu-btn" @click="drawerOpen = !drawerOpen">☰</el-button>
+          <span>{{ $route.meta.title || '' }}</span>
+        </div>
         <el-dropdown @command="onCommand">
           <span class="user">{{ auth.displayName || auth.username }}（{{ auth.roles.join('/') }}）</span>
           <template #dropdown>
@@ -54,11 +58,32 @@
 </template>
 
 <script setup>
-import { useRouter } from 'vue-router'
+import { onMounted, onUnmounted, ref, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
 
 const auth = useAuthStore()
 const router = useRouter()
+const route = useRoute()
+
+const isMobile = ref(false)
+const drawerOpen = ref(false)
+
+function onResize() {
+  isMobile.value = window.innerWidth <= 768
+  if (!isMobile.value) drawerOpen.value = false
+}
+
+watch(() => route.path, () => {
+  drawerOpen.value = false
+})
+
+onMounted(() => {
+  onResize()
+  window.addEventListener('resize', onResize)
+})
+
+onUnmounted(() => window.removeEventListener('resize', onResize))
 
 function onCommand(cmd) {
   if (cmd === 'logout') {
@@ -70,11 +95,25 @@ function onCommand(cmd) {
 
 <style scoped>
 .layout { height: 100%; }
-.aside { background: #1d2530; }
+.aside { background: #1d2530; transition: transform .25s ease; }
 .logo { color: #fff; font-size: 20px; font-weight: 700; padding: 20px 16px; letter-spacing: 1px; }
 .menu-group { color: #5b6b84; font-size: 12px; padding: 14px 20px 6px; }
 .aside :deep(.el-menu) { border-right: none; }
 .header { background: #fff; display: flex; align-items: center; justify-content: space-between; box-shadow: 0 1px 4px rgba(0,0,0,.08); }
+.header-left { display: flex; align-items: center; }
+.menu-btn { font-size: 20px; margin-right: 6px; }
 .user { cursor: pointer; color: #409eff; }
 .main { padding: 16px; }
+
+.mask { position: fixed; inset: 0; background: rgba(0, 0, 0, .45); z-index: 2000; }
+
+@media (max-width: 768px) {
+  .aside { position: fixed; top: 0; left: 0; bottom: 0; z-index: 2001; transform: translateX(-100%); }
+  .aside.open { transform: translateX(0); }
+  .logo { padding: 16px; font-size: 18px; }
+  .header { padding: 0 10px; }
+  .main { padding: 10px; overflow-x: auto; }
+  .main :deep(.el-row > .el-col) { flex: 0 0 100%; max-width: 100%; }
+  .main :deep(.el-row > .el-col + .el-col) { margin-top: 10px; }
+}
 </style>

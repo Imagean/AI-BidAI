@@ -30,6 +30,8 @@ class Settings(BaseSettings):
     CHROMA_PATH: str = "./chroma_data"
     # Embedding 模型（sentence-transformers）；为空时用内置确定性 HashEmbedding 保底
     EMBEDDING_MODEL: str = "BAAI/bge-small-zh-v1.5"
+    # 可选：CrossEncoder 重排模型（如 BAAI/bge-reranker-base）；为空时关闭重排
+    RERANK_MODEL: str = ""
     # n8n 自动化（PRD 集成层）：配置 webhook 后推送解析完成/自查完成/截止提醒/周报事件
     N8N_WEBHOOK_URL: str = ""
 

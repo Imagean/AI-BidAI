@@ -11,7 +11,16 @@
       <template #header>
         <div class="card-head">
           <span>历史应答资产（中标标记与归因）</span>
-          <div>
+          <div class="toolbar">
+            <el-input
+              v-model="searchQ"
+              placeholder="按要求语义检索历史应答"
+              style="width: 260px"
+              clearable
+              @keyup.enter="searchAssets"
+              @clear="resetSearch"
+            />
+            <el-button size="small" type="primary" plain :loading="searching" @click="searchAssets">语义检索</el-button>
             <el-button size="small" @click="loadAll">刷新</el-button>
             <el-button size="small" type="primary" @click="openCreate">新增资产</el-button>
           </div>
@@ -20,6 +29,9 @@
       <el-table :data="assets" v-loading="loading">
         <el-table-column prop="title" label="资产标题" min-width="180" show-overflow-tooltip />
         <el-table-column prop="requirement_pattern" label="适配要求" min-width="200" show-overflow-tooltip />
+        <el-table-column v-if="searchMode" label="匹配度" width="90">
+          <template #default="{ row }">{{ row.similarity != null ? Math.round(row.similarity * 100) + '%' : '-' }}</template>
+        </el-table-column>
         <el-table-column prop="industry" label="行业" width="110" />
         <el-table-column label="金额(万元)" width="110">
           <template #default="{ row }">{{ row.amount_wan || '-' }}</template>
@@ -107,6 +119,9 @@ const winLoading = ref(false)
 const saving = ref(false)
 const dialog = ref(false)
 const editingId = ref(null)
+const searchQ = ref('')
+const searchMode = ref(false)
+const searching = ref(false)
 
 const BREAKDOWNS = [
   { key: 'by_industry', title: '按行业', column: '行业' },
@@ -150,8 +165,29 @@ async function loadWinrate() {
 }
 
 function loadAll() {
+  searchQ.value = ''
+  searchMode.value = false
   loadAssets()
   loadWinrate()
+}
+
+async function searchAssets() {
+  const q = searchQ.value.trim()
+  if (!q) return resetSearch()
+  searching.value = true
+  try {
+    const data = await request.get('/assets/search', { params: { q } })
+    assets.value = Array.isArray(data) ? data : []
+    searchMode.value = true
+  } finally {
+    searching.value = false
+  }
+}
+
+function resetSearch() {
+  searchQ.value = ''
+  searchMode.value = false
+  loadAssets()
 }
 
 function openCreate() {
@@ -207,4 +243,5 @@ onMounted(loadAll)
 
 <style scoped>
 .card-head { display: flex; justify-content: space-between; align-items: center; }
+.toolbar { display: flex; align-items: center; gap: 8px; }
 </style>

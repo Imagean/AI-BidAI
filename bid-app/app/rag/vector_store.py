@@ -25,6 +25,8 @@ COLLECTIONS = {
 
 _client = None
 _embed_model = None
+_reranker = None
+_rerank_unavailable = False
 
 
 # ---------- Embedding ----------
@@ -105,11 +107,37 @@ def get_client():
         return None
 
 
+def _get_reranker():
+    """RERANK_MODEL 非空时懒加载 CrossEncoder；失败时关闭重排并降级为向量相似度。"""
+    global _reranker, _rerank_unavailable
+    model_name = get_settings().RERANK_MODEL
+    if not model_name or _rerank_unavailable:
+        return None
+    if _reranker is not None:
+        return _reranker
+    try:
+        from sentence_transformers import CrossEncoder
+
+        _reranker = CrossEncoder(model_name, max_length=512)
+        logger.info(f"RAG 重排模型已加载：{model_name}")
+    except Exception as exc:  # noqa: BLE001 模型缺失/下载失败 → 关闭重排
+        logger.warning(f"重排模型 {model_name} 加载失败，回退向量相似度: {exc}")
+        _rerank_unavailable = True
+        _reranker = None
+    return _reranker
+
+
+def _sigmoid(value: float) -> float:
+    return 1.0 / (1.0 + math.exp(-float(value)))
+
+
 def reset_client():
-    """测试/重连用：清空缓存的 client。"""
-    global _client, _embed_model
+    """测试/重连用：清空缓存的 client、Embedding 与重排模型。"""
+    global _client, _embed_model, _reranker, _rerank_unavailable
     _client = None
     _embed_model = None
+    _reranker = None
+    _rerank_unavailable = False
 
 
 def get_collection(name: str, client=None):
@@ -153,13 +181,17 @@ def delete_ids(collection_key: str, ids: list[str]) -> bool:
 
 
 def query(collection_key: str, text: str, n: int = 5, min_similarity: float = 0.0, where: dict | None = None) -> list[dict]:
-    """语义检索，返回 [{id, document, metadata, similarity}]（按相似度降序，过滤 min_similarity）。"""
+    """语义检索，返回 [{id, document, metadata, similarity}]（按相似度降序，过滤 min_similarity）。
+
+    配置 RERANK_MODEL 时先多召回候选，再用 CrossEncoder 重排后取前 n 条。
+    """
     col = get_collection(COLLECTIONS[collection_key])
     if col is None or not text.strip():
         return []
     try:
         emb = _get_embed_fn()([text])
-        res = col.query(query_embeddings=emb, n_results=n, where=where)
+        candidate_n = max(n * 3, n) if get_settings().RERANK_MODEL else n
+        res = col.query(query_embeddings=emb, n_results=candidate_n, where=where)
         out = []
         for i, doc_id in enumerate(res.get("ids", [[]])[0]):
             dist = (res.get("distances") or [[1.0]])[0][i]
@@ -174,7 +206,17 @@ def query(collection_key: str, text: str, n: int = 5, min_similarity: float = 0.
                     "similarity": similarity,
                 }
             )
-        return out
+        reranker = _get_reranker()
+        if reranker is not None and len(out) > 1:
+            scores = reranker.predict(
+                [[text, item["document"]] for item in out],
+                batch_size=8,
+                show_progress_bar=False,
+            )
+            for item, score in zip(out, scores):
+                item["rerank_score"] = round(_sigmoid(score), 4)
+            out.sort(key=lambda item: -item["rerank_score"])
+        return out[:n]
     except Exception as exc:  # noqa: BLE001
         logger.warning(f"query {collection_key} 失败: {exc}")
         return []

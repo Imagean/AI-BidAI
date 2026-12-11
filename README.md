@@ -7,6 +7,7 @@
 - 架构设计：[docs/06-架构设计.md](docs/06-架构设计.md)
 - 评测报告：[docs/02-评测报告.md](docs/02-评测报告.md)
 - 性能测试报告：[docs/07-性能测试报告.md](docs/07-性能测试报告.md)
+- 微调报告：[docs/08-微调报告.md](docs/08-微调报告.md)
 - 领域速成：[docs/01-领域速成-招投标.md](docs/01-领域速成-招投标.md)
 
 ---
@@ -28,7 +29,7 @@
 | F11 标书组装 | Word 组装、分页预览、版本对比、签发固化 | python-docx |
 | F12 法规知识库 | 法规导入、RAG 检索、合规问答与法条引用 | `laws` |
 | F13 竞对分析 | 中标记录、报价区间、竞争态势摘要 | `competitors` |
-| F14 Agent 助手 | 工具调用（MySQL/文件/信用/法规）、链路可视化 | MCP + 工具注册表 |
+| F14 Agent 助手 | 有界 ReAct（工具选择→调用→观察，≤3 轮）+ 意图路由兜底、链路可视化 | MCP + 工具注册表 |
 | F15 项目看板 | 项目阶段看板、任务清单、通知中心 | `projects` / `tasks` |
 | F16 配置中心 | ★规则、判定口径、风险规则、模板库 | `ConfigCenter` |
 | F17 数据中台 | 采集、清洗、处理、治理独立服务 | `data-platform` |
@@ -121,12 +122,32 @@ cd web;            npm run dev                   # http://localhost:5173
 - 健康检查：`GET http://127.0.0.1:8001/health`。
 - 接口文档：`http://127.0.0.1:8001/docs`。
 
-### 4.3 可选外部依赖
+### 4.3 一键启动（Python）
+
+```powershell
+python scripts/start_all.py              # 后台启动全部服务
+python scripts/start_all.py --no-worker  # 不启动异步 worker
+python scripts/start_all.py --stop       # 停止全部服务
+```
+
+- 自动跳过已占用端口，日志写入 `logs/`，PID 记录在 `.run/pids.json`
+- 启动后访问 `http://localhost:5173`
+
+### 4.4 可选外部依赖
 
 ```powershell
 # 本地 Chroma（不启动则 RAG 自动降级）
 chroma run --path ./bid-app/chroma_data
 # Redis 仅预留给后续 Celery，可暂不启动
+```
+
+### 4.5 初始化演示数据（可选）
+
+```powershell
+# 企业基本信息 / 人员证书 / 企业材料
+python scripts/seed_demo_company.py
+# 将 data/real/tender_texts 中的真实招标文本重建为 DOCX 并导入（默认导入全部并解析）
+python scripts/import_real_tenders.py
 ```
 
 ---
@@ -224,14 +245,15 @@ alembic downgrade -1
 | `LLM_GATEWAY_URL` | `http://127.0.0.1:8004/llm/chat` | 模型网关地址 |
 | `CHROMA_URL` / `CHROMA_PATH` | 空 / `./chroma_data` | 向量库 HTTP 或本地目录 |
 | `EMBEDDING_MODEL` | `BAAI/bge-small-zh-v1.5` | 为空时使用 HashEmbedding |
+| `RERANK_MODEL` | 空 | 可选 CrossEncoder 重排（如 `BAAI/bge-reranker-base`） |
 | `N8N_WEBHOOK_URL` | 空 | 自动化事件推送 |
 
 ---
 
 ## 10. 已知限制与后续规划
 
-- RAG 默认使用 `bge-small-zh` + HashEmbedding 保底，尚未接入 bge-m3 与 reranker。
-- Agent 为工具编排式实现，尚未升级为完整 ReAct 循环。
+- RAG 默认使用 `bge-small-zh` + HashEmbedding 保底；支持通过 `RERANK_MODEL` 开启 bge-reranker 重排（默认关闭）。
+- Agent 为有界 ReAct（最多 3 轮工具调用），复杂多步规划能力仍有限，LLM 不可用时自动回退意图路由。
 - Redis / Celery 依赖已预留，当前队列使用数据库实现，便于单机演示与多 worker 水平扩容。
 - 扫描件 OCR、Embedding 模型首次运行需联网下载。
 - 评测标注数据为公开招投标数据构建，评测结论见 [docs/02-评测报告.md](docs/02-评测报告.md)。

@@ -5,7 +5,10 @@
       <div v-if="!messages.length" class="empty">你好，我是投标助手，可以帮你查询条款要求、企业资质、法规依据等，请输入问题。</div>
       <div v-for="(m, i) in messages" :key="i" class="msg" :class="m.role">
         <div class="bubble">{{ m.content }}</div>
-        <div v-if="m.tools_used?.length" class="tools">
+        <div v-if="m.mode || m.tools_used?.length" class="tools">
+          <el-tag v-if="m.mode" size="small" :type="m.mode === 'react' ? 'success' : 'info'" effect="plain" class="tool-tag">
+            {{ m.mode === 'react' ? `ReAct · ${m.steps?.length || 0} 步` : '规则路由' }}
+          </el-tag>
           <el-tooltip
             v-for="(t, j) in m.tools_used"
             :key="j"
@@ -51,7 +54,13 @@ async function send() {
   sending.value = true
   try {
     const data = await request.post('/agent/chat', { message: text })
-    messages.value.push({ role: 'assistant', content: data.reply, tools_used: data.tools_used || [] })
+    messages.value.push({
+      role: 'assistant',
+      content: data.reply,
+      tools_used: data.tools_used || [],
+      mode: data.mode || 'router',
+      steps: data.steps || [],
+    })
   } finally {
     sending.value = false
     scrollToBottom()

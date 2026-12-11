@@ -2610,24 +2610,32 @@ def search_assets(q: str = "", user: User = Depends(get_current_user), db: Sessi
     from app.rag import query as rag_query
 
     rows = []
+    similarities: dict[int, float] = {}
     if q:
         hits = rag_query("assets", q, n=10, min_similarity=0.15)
         if hits:
-            id_order = {h["id"]: h["similarity"] for h in hits}
-            db_rows = db.query(AnswerAsset).filter(AnswerAsset.id.in_([int(i.replace("asset-", "")) for i in id_order])).all()
-            rows = sorted(db_rows, key=lambda a: -id_order.get(f"asset-{a.id}", 0))
+            for hit in hits:
+                try:
+                    similarities[int(str(hit["id"]).replace("asset-", ""))] = hit["similarity"]
+                except (TypeError, ValueError):
+                    continue
+            id_order = {int(str(h["id"]).replace("asset-", "")): h["similarity"] for h in hits}
+            db_rows = db.query(AnswerAsset).filter(AnswerAsset.id.in_(id_order)).all()
+            rows = sorted(db_rows, key=lambda a: -id_order.get(a.id, 0))
     if not rows:
         query = db.query(AnswerAsset)
         if q:
             like = f"%{q}%"
             query = query.filter(or_(AnswerAsset.requirement_pattern.like(like), AnswerAsset.content.like(like)))
         rows = query.order_by(AnswerAsset.won.desc(), AnswerAsset.id.desc()).limit(50).all()
-    return ApiResponse(
-        data=[
-            {"id": a.id, "title": a.title, "requirement_pattern": a.requirement_pattern, "content": a.content, "won": a.won}
-            for a in rows
-        ]
-    )
+    metas = _asset_meta_map(db)
+    data = []
+    for asset in rows:
+        payload = _asset_payload(asset, metas.get(asset.id))
+        if asset.id in similarities:
+            payload["similarity"] = similarities[asset.id]
+        data.append(payload)
+    return ApiResponse(data=data)
 
 
 # ---------- 10. 法规库 ----------
@@ -3046,16 +3054,17 @@ def project_competitor_brief(project_id: int, user: User = Depends(get_current_u
     )
 
 
-# ---------- 12. Agent 投标助手（意图路由 + MCP 工具调用） ----------
+# ---------- 12. Agent 投标助手（ReAct 循环 + 意图路由兜底 + MCP 工具调用） ----------
 class AgentChatIn(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
+    mode: str = Field(default="auto", pattern="^(auto|router|react)$")
 
 
-@router.post("/agent/chat", response_model=ApiResponse)
-def agent_chat(body: AgentChatIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def _agent_router_reply(msg: str, user: User, db: Session) -> ApiResponse:
+    """意图路由实现：LLM 不可用或 ReAct 失败时兜底，保证可预测、零模型依赖。"""
     from app.mcp import call_tool
 
-    msg = body.message.strip()
+    msg = msg.strip()
     traces: list[dict] = []
     uid = user.id
 
@@ -3207,6 +3216,98 @@ def agent_chat(body: AgentChatIn, user: User = Depends(get_current_user), db: Se
         "7) 澄清函：问“帮我生成澄清函”。"
     )
     return ApiResponse(data={"reply": reply, "tools_used": traces})
+
+
+_AGENT_TOOLS_DOC = """
+- mysql.query_projects {"limit": 5}：查询最近项目
+- mysql.project_stats {}：项目/要求/判定统计
+- mysql.latest_check_summary {"project_id": 0}：最新自查汇总（0 表示最新项目）
+- filesystem.list_tender_files {}：招标文件列表
+- filesystem.search_text_files {"keyword": "关键词", "max_hits": 5}：在文本库检索
+- filesystem.read_text_file {"rel_path": "相对路径", "max_chars": 2000}：读取文本文件
+- mock-credit-api.query_company_credit {"company_name": "企业名"}：企业信用核验
+""".strip()
+
+
+def _json_object(text: str) -> dict | None:
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        value = json.loads(text[start : end + 1])
+        return value if isinstance(value, dict) else None
+    except (ValueError, TypeError):
+        return None
+
+
+def _agent_react_reply(message: str, user: User, db: Session):
+    """有界 ReAct：思考 → 调用只读工具 → 观察，最多 3 轮，再汇总回答。
+
+    返回 (reply, traces, steps)；LLM 不可用或无法解析时返回 None，由调用方回退意图路由。
+    """
+    from app.mcp import call_tool
+
+    traces: list[dict] = []
+    steps: list[dict] = []
+    observations: list[str] = []
+
+    for index in range(3):
+        history = "\n".join(observations) if observations else "（暂无）"
+        prompt = (
+            "你是投标助手，必须使用工具获取事实后回答。只输出 JSON，不要输出其它文字。\n"
+            '输出格式：{"thought":"一句话推理","action":"工具名或 final","args":{},"answer":"action=final 时的回答"}\n'
+            "规则：\n"
+            "1) 需要项目/判定/文件/信用数据时先调用工具；\n"
+            "2) 信息足够或无法再推进时 action=final，并在 answer 中给出结论；\n"
+            "3) 不要臆测工具未返回的数据。\n"
+            f"可用工具：\n{_AGENT_TOOLS_DOC}\n\n"
+            f"用户问题：{message}\n"
+            f"已执行：\n{history}"
+        )
+        raw = _llm_chat(prompt, timeout=60.0, scene="agent")
+        obj = _json_object(raw or "")
+        if obj is None:
+            return None
+        action = str(obj.get("action") or "").strip()
+        thought = str(obj.get("thought") or "").strip()
+        if action in ("final", "answer", "none", ""):
+            answer = str(obj.get("answer") or thought).strip()
+            if not answer:
+                return None
+            steps.append({"step": index + 1, "thought": thought, "action": "final", "ok": True})
+            return answer, traces, steps
+        args = obj.get("args") if isinstance(obj.get("args"), dict) else {}
+        trace = call_tool(db, user.id, action, args)
+        traces.append(trace)
+        steps.append(
+            {"step": index + 1, "thought": thought, "action": action, "ok": bool(trace.get("ok"))}
+        )
+        observations.append(f"{action} => {trace.get('summary', '')}")
+
+    history = "\n".join(observations) or "（暂无）"
+    answer = _llm_chat(
+        "根据以下工具结果回答用户问题，只依据已返回的事实；信息不足时明确说明。\n"
+        f"用户问题：{message}\n工具结果：\n{history}",
+        timeout=60.0,
+        scene="agent",
+    )
+    if not answer:
+        return None
+    return answer.strip(), traces, steps
+
+
+@router.post("/agent/chat", response_model=ApiResponse)
+def agent_chat(body: AgentChatIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """auto：有 LLM 时走 ReAct，失败回退意图路由；router 强制规则路由。"""
+    if body.mode == "router" or not settings.LLM_API_KEY:
+        return _agent_router_reply(body.message, user, db)
+    result = _agent_react_reply(body.message, user, db)
+    if result is None:
+        resp = _agent_router_reply(body.message, user, db)
+        resp.data["mode"] = "router"
+        return resp
+    reply, traces, steps = result
+    return ApiResponse(data={"reply": reply, "tools_used": traces, "mode": "react", "steps": steps})
 
 
 # ---------- 12.1 Agent 运行指标（PRD F18：工具调用成功率/任务完成率，真实调用数据） ----------

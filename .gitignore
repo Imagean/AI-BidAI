@@ -22,7 +22,7 @@ bid-app/storage/
 bid-app/chroma_data/
 logs/
 .run/
-data/eval/annotation_template.csv
+data/eval/annotation_*.csv
 *.log
 .DS_Store
 

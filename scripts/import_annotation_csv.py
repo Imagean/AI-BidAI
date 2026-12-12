@@ -28,6 +28,16 @@ VERDICTS = {"", "pass", "partial", "fail", "insufficient"}
 NEED_MATERIALS = {"pass", "partial", "fail"}
 
 
+def _read_rows(path: Path) -> list[dict]:
+    for encoding in ("utf-8-sig", "gbk"):
+        try:
+            with open(path, encoding=encoding, newline="") as handle:
+                return list(csv.DictReader(handle))
+        except UnicodeDecodeError:
+            continue
+    raise SystemExit("无法识别 CSV 编码，请在 Excel 中另存为「CSV UTF-8（逗号分隔）」后重试")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="回填真实评测人工标注 CSV")
     parser.add_argument("--csv", type=Path, required=True)
@@ -40,8 +50,7 @@ def main() -> int:
 
     stats = Counter()
     errors: list[str] = []
-    with open(args.csv, encoding="utf-8-sig", newline="") as handle:
-        rows = list(csv.DictReader(handle))
+    rows = _read_rows(args.csv)
 
     with SessionLocal() as db:
         for line_no, row in enumerate(rows, start=2):

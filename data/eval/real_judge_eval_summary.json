@@ -1,20 +1,20 @@
 {
-  "labeled": 120,
+  "labeled": 480,
   "ai_draft": 0,
   "label_mode": "human",
   "by_category": {
-    "qualification": 20,
-    "performance": 20,
-    "finance": 20,
-    "tech": 20,
-    "score": 20,
-    "formal": 20
+    "qualification": 80,
+    "performance": 80,
+    "finance": 80,
+    "tech": 80,
+    "score": 80,
+    "formal": 80
   },
   "by_verdict": {
-    "pass": 30,
-    "partial": 30,
-    "fail": 30,
-    "insufficient": 30
+    "pass": 120,
+    "partial": 120,
+    "fail": 120,
+    "insufficient": 120
   },
   "errors": [],
   "missing": [],

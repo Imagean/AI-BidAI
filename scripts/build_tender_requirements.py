@@ -163,7 +163,7 @@ def load_titles(db_path: Path = DB_PATH) -> dict[int, str]:
         conn.close()
 
 
-def stratified_sample(candidates: list[dict], per_category: int) -> list[dict]:
+def stratified_sample(candidates: list[dict], per_category: int, id_start: int = 1) -> list[dict]:
     by_cat = defaultdict(list)
     for c in candidates:
         by_cat[c["category"]].append(c)
@@ -187,7 +187,7 @@ def stratified_sample(candidates: list[dict], per_category: int) -> list[dict]:
             if not progressed:
                 break
     for i, item in enumerate(selected, 1):
-        item["id"] = f"tender-{i:04d}"
+        item["id"] = f"tender-{id_start + i - 1:04d}"
         item["expected"] = ""  # 待人工标注
         item["materials"] = ""
         item["label_status"] = "pending"
@@ -202,12 +202,23 @@ def main() -> int:
     ap.add_argument("--gateway", default=GATEWAY)
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--workers", type=int, default=4, help="LLM 并发数")
+    ap.add_argument("--id-start", type=int, default=1, help="队列起始编号（避免与既有标注冲突）")
+    ap.add_argument("--exclude-existing", action="store_true", help="排除 real_eval_item 中已有内容")
+    ap.add_argument("--out-suffix", default="", help="输出文件后缀，如 _v2")
     args = ap.parse_args()
 
     files = sorted(Path(args.text_dir).glob("*.json"), key=lambda p: int(p.stem))
     if args.limit:
         files = files[: args.limit]
     titles = load_titles()
+    existing_norm: set[str] = set()
+    if args.exclude_existing and DB_PATH.exists():
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            existing_norm = {_norm(row[0]) for row in conn.execute("select content from real_eval_item") if row[0]}
+        finally:
+            conn.close()
+        print(f"排除已有标注内容 {len(existing_norm)} 条", flush=True)
     print(f"招标文件 {len(files)} 篇", flush=True)
 
     docs_meta, tasks = [], []
@@ -260,6 +271,8 @@ def main() -> int:
                 key = _norm(item["content"])
                 if key in seen_in_doc:
                     continue
+                if existing_norm and key in existing_norm:
+                    continue
                 seen_in_doc.add(key)
                 sig = (item["category"], signature(item["content"], item["category"]))
                 if sig_counts[sig] >= 10:  # 同类要求跨文件最多 10 条，保留多样性又防模板刷屏
@@ -281,13 +294,14 @@ def main() -> int:
                     }
                 )
 
-    queue = stratified_sample(candidates, args.per_category)
+    queue = stratified_sample(candidates, args.per_category, args.id_start)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    (OUT_DIR / "tender_candidates.jsonl").write_text(
+    suffix = args.out_suffix
+    (OUT_DIR / f"tender_candidates{suffix}.jsonl").write_text(
         "\n".join(json.dumps(c, ensure_ascii=False) for c in candidates) + ("\n" if candidates else ""),
         encoding="utf-8",
     )
-    (OUT_DIR / "tender_annotation_queue.jsonl").write_text(
+    (OUT_DIR / f"tender_annotation_queue{suffix}.jsonl").write_text(
         "\n".join(json.dumps(c, ensure_ascii=False) for c in queue) + ("\n" if queue else ""),
         encoding="utf-8",
     )
@@ -295,7 +309,7 @@ def main() -> int:
         "id", "category", "content", "section", "source_title", "source_url",
         "tender_file", "page_start", "page_end", "expected", "materials", "label_status",
     ]
-    with open(OUT_DIR / "tender_annotation_queue.csv", "w", encoding="utf-8-sig", newline="") as f:
+    with open(OUT_DIR / f"tender_annotation_queue{suffix}.csv", "w", encoding="utf-8-sig", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=csv_fields)
         writer.writeheader()
         writer.writerows({k: item.get(k, "") for k in csv_fields} for item in queue)
@@ -309,7 +323,7 @@ def main() -> int:
         "queue_source_docs": len({c["source_doc_id"] for c in queue}),
         "label_status": "pending（expected/materials 待人工填写）",
     }
-    (OUT_DIR / "tender_summary.json").write_text(
+    (OUT_DIR / f"tender_summary{suffix}.json").write_text(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     print("\n" + json.dumps(summary, ensure_ascii=False, indent=2))

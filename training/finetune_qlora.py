@@ -70,6 +70,8 @@ def main() -> None:
     ap.add_argument("--epochs", type=int, default=3)
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--max-len", type=int, default=MAX_LEN)
+    ap.add_argument("--init-adapter", default="", help="从已有 LoRA adapter 继续训练")
+    ap.add_argument("--optim", default="adamw_torch", help="优化器：adamw_torch / adamw_8bit / paged_adamw_8bit")
     args = ap.parse_args()
 
     tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
@@ -96,7 +98,12 @@ def main() -> None:
         r=16, lora_alpha=32, lora_dropout=0.05, target_modules=LORA_TARGETS,
         task_type="CAUSAL_LM",
     )
-    model = get_peft_model(model, lora)
+    if args.init_adapter:
+        from peft import PeftModel
+
+        model = PeftModel.from_pretrained(model, args.init_adapter, is_trainable=True)
+    else:
+        model = get_peft_model(model, lora)
     model.print_trainable_parameters()
 
     ds = Dataset.from_list(load_jsonl(Path(args.data_dir) / args.train_file))
@@ -118,7 +125,7 @@ def main() -> None:
         eval_strategy="no",  # 训练中不做 eval（省显存；验证 loss 用 eval_val_loss.py）
         save_strategy="epoch",
         save_total_limit=2,
-        optim="adamw_torch",  # Windows WDDM 下避免 bnb paged 统一内存换页导致系统卡死
+        optim=args.optim,  # Windows WDDM 默认用 adamw_torch；显存紧张时可用 adamw_8bit
         report_to=[],
         seed=42,
     )

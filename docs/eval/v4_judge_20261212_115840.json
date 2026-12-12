@@ -1,0 +1,66 @@
+{
+  "eval_file": "data/eval/real_holdout_24.jsonl",
+  "adapter": "qwen25-7b-bidstyle-lora-v4",
+  "results": [
+    {
+      "tag": "ft(qwen25-7b-bidstyle-lora-v4)",
+      "total": 24,
+      "correct": 17,
+      "agreement": 0.7083,
+      "parsed_total": 24,
+      "parsed_correct": 17,
+      "parsed_agreement": 0.7083,
+      "invalid": 0,
+      "per_category": {
+        "finance": {
+          "total": 4,
+          "correct": 3,
+          "agreement": 0.75
+        },
+        "formal": {
+          "total": 4,
+          "correct": 1,
+          "agreement": 0.25
+        },
+        "performance": {
+          "total": 4,
+          "correct": 3,
+          "agreement": 0.75
+        },
+        "qualification": {
+          "total": 4,
+          "correct": 3,
+          "agreement": 0.75
+        },
+        "score": {
+          "total": 4,
+          "correct": 3,
+          "agreement": 0.75
+        },
+        "tech": {
+          "total": 4,
+          "correct": 4,
+          "agreement": 1.0
+        }
+      },
+      "confusion": {
+        "fail": {
+          "fail": 3,
+          "partial": 2,
+          "pass": 1
+        },
+        "insufficient": {
+          "fail": 3,
+          "insufficient": 3
+        },
+        "partial": {
+          "partial": 5,
+          "pass": 1
+        },
+        "pass": {
+          "pass": 6
+        }
+      }
+    }
+  ]
+}

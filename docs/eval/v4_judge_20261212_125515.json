@@ -1,0 +1,132 @@
+{
+  "eval_file": "data/eval/real_judge_eval.jsonl",
+  "adapter": "qwen25-7b-bidstyle-lora-v5",
+  "results": [
+    {
+      "tag": "base(gateway)",
+      "total": 480,
+      "correct": 387,
+      "agreement": 0.8063,
+      "parsed_total": 480,
+      "parsed_correct": 387,
+      "parsed_agreement": 0.8063,
+      "invalid": 0,
+      "per_category": {
+        "qualification": {
+          "total": 80,
+          "correct": 63,
+          "agreement": 0.7875
+        },
+        "performance": {
+          "total": 80,
+          "correct": 60,
+          "agreement": 0.75
+        },
+        "finance": {
+          "total": 80,
+          "correct": 58,
+          "agreement": 0.725
+        },
+        "tech": {
+          "total": 80,
+          "correct": 73,
+          "agreement": 0.9125
+        },
+        "score": {
+          "total": 80,
+          "correct": 70,
+          "agreement": 0.875
+        },
+        "formal": {
+          "total": 80,
+          "correct": 63,
+          "agreement": 0.7875
+        }
+      },
+      "confusion": {
+        "pass": {
+          "pass": 117,
+          "partial": 1,
+          "insufficient": 2
+        },
+        "partial": {
+          "partial": 98,
+          "pass": 19,
+          "fail": 3
+        },
+        "fail": {
+          "fail": 82,
+          "pass": 10,
+          "partial": 27,
+          "insufficient": 1
+        },
+        "insufficient": {
+          "fail": 30,
+          "insufficient": 90
+        }
+      }
+    },
+    {
+      "tag": "ft(qwen25-7b-bidstyle-lora-v5)",
+      "total": 480,
+      "correct": 431,
+      "agreement": 0.8979,
+      "parsed_total": 480,
+      "parsed_correct": 431,
+      "parsed_agreement": 0.8979,
+      "invalid": 0,
+      "per_category": {
+        "qualification": {
+          "total": 80,
+          "correct": 74,
+          "agreement": 0.925
+        },
+        "performance": {
+          "total": 80,
+          "correct": 67,
+          "agreement": 0.8375
+        },
+        "finance": {
+          "total": 80,
+          "correct": 72,
+          "agreement": 0.9
+        },
+        "tech": {
+          "total": 80,
+          "correct": 74,
+          "agreement": 0.925
+        },
+        "score": {
+          "total": 80,
+          "correct": 74,
+          "agreement": 0.925
+        },
+        "formal": {
+          "total": 80,
+          "correct": 70,
+          "agreement": 0.875
+        }
+      },
+      "confusion": {
+        "pass": {
+          "pass": 116,
+          "fail": 3,
+          "insufficient": 1
+        },
+        "partial": {
+          "partial": 106,
+          "pass": 10,
+          "fail": 4
+        },
+        "fail": {
+          "fail": 89,
+          "pass": 8,
+          "partial": 23
+        },
+        "insufficient": {
+          "insufficient": 120
+        }
+      }
+    }
+  ]
+}

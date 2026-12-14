@@ -233,7 +233,7 @@ async function saveModel() {
 async function calc() {
   calcLoading.value = true
   try {
-    result.value = await request.post(`/projects/${pid.value}/score-calc`)
+    result.value = await request.post(`/projects/${pid.value}/score-calc`, null, { timeout: 300000 })
     ElMessage.success('测算完成')
     loadScenarios()
   } finally {

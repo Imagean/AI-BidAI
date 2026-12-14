@@ -268,7 +268,7 @@ async function doUpload(opt) {
   const fd = new FormData()
   fd.append('file', opt.file)
   fd.append('file_type', uploadType.value)
-  const data = await request.post(`/projects/${pid.value}/files`, fd)
+  const data = await request.post(`/projects/${pid.value}/files`, fd, { timeout: 300000 })
   ElMessage.success(`上传成功（${FILE_TYPE[data.file_type] || data.file_type} v${data.version}），请点击"解析文档"`)
   await loadFiles()
   fileId.value = data.id
@@ -277,7 +277,7 @@ async function doUpload(opt) {
 async function parseFile() {
   parsing.value = true
   try {
-    const data = await request.post(`/files/${fileId.value}/parse`)
+    const data = await request.post(`/files/${fileId.value}/parse`, null, { timeout: 600000 })
     ElMessage.success(`解析完成，共 ${data.chunks ?? 0} 个片段`)
   } finally {
     parsing.value = false
@@ -286,8 +286,9 @@ async function parseFile() {
 
 async function extract() {
   extracting.value = true
+  ElMessage.info('正在抽取要求，长文档可能需要 1~3 分钟，请勿关闭页面')
   try {
-    const data = await request.post(`/files/${fileId.value}/extract`)
+    const data = await request.post(`/files/${fileId.value}/extract`, null, { timeout: 900000 })
     ElMessage.success(`抽取完成，共 ${data.count ?? 0} 条要求`)
     loadReview()
     loadReqs()

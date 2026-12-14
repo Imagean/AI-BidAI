@@ -242,7 +242,7 @@ async function loadSigned() {
 async function generate(newVersion) {
   genLoading.value = true
   try {
-    const data = await request.post(`/projects/${pid.value}/drafts/generate`, { new_version: newVersion })
+    const data = await request.post(`/projects/${pid.value}/drafts/generate`, { new_version: newVersion }, { timeout: 600000 })
     if (!data.created) ElMessage.warning('没有可生成的草稿（需先完成符合性自查且存在符合/部分符合项）')
     else ElMessage.success(`已生成 v${data.version} 共 ${data.created} 段`)
     currentVersion.value = data.version || currentVersion.value

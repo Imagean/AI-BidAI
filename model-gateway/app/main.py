@@ -3,7 +3,9 @@
 W2 核心：LLM 对话路由（API 未配置时回退确定性 stub）/ Embedding 统一接入 / 调用日志与统计。
 统一响应格式：{"code": 0, "message": "ok", "data": ...}
 """
+import logging
 import math
+import threading
 import time
 
 import httpx
@@ -18,8 +20,33 @@ from app.models import ModelCallLog, ModelRoute
 
 settings = get_settings()
 init_db()
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="智标 BidAI - 模型网关", version="0.3.0")
+
+_embed_model = None
+_embed_failed = False
+_embed_lock = threading.Lock()
+
+
+def _get_local_embedder():
+    """懒加载本地 Embedding 模型（统一由网关提供向量化，禁止业务服务各自加载）。"""
+    global _embed_model, _embed_failed
+    if not settings.LOCAL_EMBEDDING_MODEL or settings.APP_ENV == "test" or _embed_failed:
+        return None
+    if _embed_model is not None:
+        return _embed_model
+    with _embed_lock:
+        if _embed_model is not None or _embed_failed:
+            return _embed_model
+        try:
+            from sentence_transformers import SentenceTransformer
+
+            _embed_model = SentenceTransformer(settings.LOCAL_EMBEDDING_MODEL)
+        except Exception as exc:  # noqa: BLE001 模型不可用时降级
+            logger.warning(f"本地 Embedding 模型加载失败，回退 API/stub: {exc}")
+            _embed_failed = True
+    return _embed_model
 
 
 @app.middleware("http")
@@ -65,6 +92,8 @@ class ChatRequest(BaseModel):
     messages: list[ChatMessage]
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     scene: str = Field(default="default", max_length=64)
+    # 可选：单次请求覆盖路由 provider（api/local），用于草稿模型对比
+    provider: str = Field(default="", pattern="^(api|local)?$")
 
 
 class EmbedRequest(BaseModel):
@@ -93,19 +122,20 @@ def _provider_config(provider: str) -> dict:
     }
 
 
-def _resolve_route(db, scene: str) -> dict:
-    """解析场景路由：场景未配置时回退 default，再回退 API。"""
+def _resolve_route(db, scene: str, provider_override: str = "") -> dict:
+    """解析场景路由：场景未配置时回退 default，再回退 API；provider_override 可临时指定。"""
     row = db.query(ModelRoute).filter(ModelRoute.scene == scene).first()
     if row is None and scene != "default":
         row = db.query(ModelRoute).filter(ModelRoute.scene == "default").first()
-    provider = row.provider if row else "api"
+    provider = provider_override or (row.provider if row else "api")
     config = _provider_config(provider)
+    use_row_model = bool(row and row.model and (not provider_override or row.provider == provider_override))
     return {
         "scene": scene,
         "provider": provider,
         "base_url": config["base_url"],
         "api_key": config["api_key"],
-        "model": (row.model if row and row.model else config["model"]),
+        "model": (row.model if use_row_model else config["model"]),
         "is_custom": row is not None,
     }
 
@@ -317,7 +347,7 @@ def reset_route(scene: str):
 def llm_chat(body: ChatRequest):
     start = time.perf_counter()
     with SessionLocal() as db:
-        route = _resolve_route(db, body.scene)
+        route = _resolve_route(db, body.scene, body.provider)
     ok, error = True, None
     content, model, usage = None, route["model"], {}
     fallback = False
@@ -371,7 +401,16 @@ def embeddings(body: EmbedRequest):
         route = _resolve_route(db, body.scene)
     ok, error = True, None
     vectors, model = None, route["model"]
-    if _route_enabled(route):
+    # 优先本地 Embedding 模型（与历史 Chroma 向量维度/口径一致），失败再走云端 API/stub
+    local_model = _get_local_embedder()
+    if local_model is not None:
+        try:
+            encoded = local_model.encode(body.texts, normalize_embeddings=True)
+            vectors = [[float(x) for x in vec] for vec in encoded]
+            model = f"local:{settings.LOCAL_EMBEDDING_MODEL}"
+        except Exception as exc:  # noqa: BLE001
+            ok, error = False, str(exc)
+    if vectors is None and _route_enabled(route):
         try:
             vectors, model = _call_embeddings_api(body.texts, route["base_url"], route["api_key"], route["model"])
         except Exception as exc:

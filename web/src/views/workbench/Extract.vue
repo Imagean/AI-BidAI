@@ -179,14 +179,14 @@ const NATURE = {
 }
 const FILE_TYPE = { tender_doc: '招标文件', clarification: '答疑文件', attachment: '附件' }
 const fileLabel = (f) => `${FILE_TYPE[f.file_type] || f.file_type} v${f.version} · ${f.name}`
+// 与后端 RequirementItem.category 枚举保持一致（qualification/performance/finance/tech/formal/score）
 const CATS = {
   qualification: '资质要求',
   performance: '业绩要求',
-  technical: '技术要求',
-  commercial: '商务要求',
-  service: '服务要求',
-  price: '价格要求',
-  other: '其他',
+  finance: '财务要求',
+  tech: '技术参数',
+  formal: '形式要求',
+  score: '评分项',
 }
 const RISK = {
   high: { label: '高风险', type: 'danger' },

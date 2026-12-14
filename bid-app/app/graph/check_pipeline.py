@@ -113,7 +113,7 @@ def verify_citation(result: dict, tender_text: str, company_corpus: list[str]) -
 
 def build_check_graph(db, user_id: int):
     """按请求编译图（db/user 通过闭包注入，state 保持可序列化）。"""
-    from app.api.bidding import (
+    from app.services.check import (
         _judge_requirement,
         _llm_check_verdicts,
         _select_law_text,
@@ -207,9 +207,13 @@ def build_check_graph(db, user_id: int):
         }
 
     def llm_batch(state: CheckState) -> dict:
-        """单次 LLM 批量判定（非 formal 项）。企业资料以 dict 代理传入，保持 state 可序列化。"""
+        """单次 LLM 批量判定（排除 formal 与 numeric 项，后两者走确定性路径）。"""
         progress.set_stage(state["project_id"], "llm")
-        targets = [r for r in state["requirements"] if r["category"] != "formal"]
+        targets = [
+            r
+            for r in state["requirements"]
+            if r["category"] != "formal" and r.get("judge_type") != "numeric"
+        ]
         if not targets or not settings.LLM_API_KEY:
             return {"llm_verdicts": {}, "mode": "rules"}
         verdicts = _llm_check_verdicts(
@@ -236,7 +240,9 @@ def build_check_graph(db, user_id: int):
         precheck_names = set(st.get("precheck_names", []))
         llm_verdicts = st.get("llm_verdicts", {})
 
-        if req.category != "formal" and req.id in llm_verdicts:
+        # 数值类要求必须走精确计算路径（PRD F6），formal 走形式检查
+        deterministic = req.category == "formal" or req.judge_type == "numeric"
+        if not deterministic and req.id in llm_verdicts:
             v = llm_verdicts[req.id]
             verdict, judge_path = v["verdict"], "llm"
             reason, evidence = v["reason"], v["company_evidence"]

@@ -192,6 +192,7 @@ const CATEGORY_OPTIONS = [
   { value: 'finance', label: '财务要求' },
   { value: 'tech', label: '技术参数' },
   { value: 'formal', label: '形式要求' },
+  { value: 'score', label: '评分项' },
 ]
 
 const clone = (value) => JSON.parse(JSON.stringify(value))

@@ -256,7 +256,8 @@ alembic downgrade -1
 | `GATEWAY_API_KEY` | 空 | model-gateway 服务级鉴权；非空时业务接口需 `X-API-Key`（bid-app 自动携带） |
 | `EVAL_API_KEY` | 空 | eval-platform 服务级鉴权；非空时业务接口需 `X-API-Key` |
 | `CHROMA_URL` / `CHROMA_PATH` | 空 / `./chroma_data` | 向量库 HTTP 或本地目录 |
-| `EMBEDDING_MODEL` | `BAAI/bge-small-zh-v1.5` | 为空时使用 HashEmbedding |
+| `EMBEDDING_GATEWAY_URL` | `http://127.0.0.1:8004/embeddings` | 统一 Embedding 入口（网关本地 bge 模型）；失败时回退本地 |
+| `EMBEDDING_MODEL` | `BAAI/bge-small-zh-v1.5` | 本地兜底模型；为空时使用 HashEmbedding |
 | `RERANK_MODEL` | 空 | 可选 CrossEncoder 重排（如 `BAAI/bge-reranker-base`） |
 | `N8N_WEBHOOK_URL` | 空 | 自动化事件推送 |
 
@@ -264,7 +265,7 @@ alembic downgrade -1
 
 ## 10. 已知限制与后续规划
 
-- RAG 默认使用 `bge-small-zh` + HashEmbedding 保底；支持通过 `RERANK_MODEL` 开启 bge-reranker 重排（默认关闭）。
+- RAG 向量化统一由 model-gateway `/embeddings` 提供（本地 `bge-small-zh`），网关不可用时回退本地模型 + HashEmbedding 保底；支持通过 `RERANK_MODEL` 开启 bge-reranker 重排（默认关闭）。
 - Agent 为有界 ReAct（最多 3 轮工具调用），复杂多步规划能力仍有限，LLM 不可用时自动回退意图路由。
 - Redis / Celery 依赖已预留，当前队列使用数据库实现，便于单机演示与多 worker 水平扩容。
 - 扫描件 OCR、Embedding 模型首次运行需联网下载。

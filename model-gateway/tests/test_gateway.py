@@ -105,6 +105,18 @@ def test_embeddings_stub_deterministic_normalized():
     assert vectors[0] != vectors[1]
 
 
+def test_chat_provider_override():
+    """请求级 provider 覆盖：草稿对比时指定 api/local，不影响场景路由配置。"""
+    resp = client.post(
+        "/llm/chat",
+        json={"messages": [{"role": "user", "content": "对比测试"}], "scene": "draft", "provider": "api"},
+    )
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["route"]["provider"] == "api"
+    assert data["stub"] is True
+
+
 def test_calls_stats_aggregation():
     # 前置测试已写入 extract_test(成功) 与 fallback_test(失败) 各一条
     resp = client.get("/calls/stats")

@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.deps import get_current_user
+from app.core.llm import llm_chat, parse_llm_array
 from app.db.session import get_db
 from app.models.bidding import RequirementConflict, RequirementItem
 from app.models.tender import TenderProject
@@ -96,21 +97,13 @@ def _detect_conflicts_llm(requirements: list[RequirementItem]) -> list[dict]:
     """LLM 语义冲突检测（补充规则覆盖不到的情形）；失败返回空。"""
     if not settings.LLM_API_KEY or not requirements:
         return []
-    from app.api.bidding import _llm_chat
-
     lines = [f"{r.item_no}: {r.content[:120]}" for r in requirements[:80]]
-    raw = _llm_chat(f"{CONFLICT_PROMPT}\n\n【要求条款】\n" + "\n".join(lines), timeout=120.0, scene="conflict")
-    if not raw:
-        return []
-    start, end = raw.find("["), raw.rfind("]")
-    if start < 0 or end <= start:
-        return []
-    try:
-        arr = json.loads(raw[start : end + 1])
-    except (ValueError, TypeError):
+    raw = llm_chat(f"{CONFLICT_PROMPT}\n\n【要求条款】\n" + "\n".join(lines), timeout=120.0, scene="conflict")
+    arr = parse_llm_array(raw)
+    if not arr:
         return []
     out = []
-    for it in arr if isinstance(arr, list) else []:
+    for it in arr:
         if not isinstance(it, dict) or not str(it.get("topic", "")).strip():
             continue
         out.append(

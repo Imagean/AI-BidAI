@@ -8,15 +8,22 @@
         <el-select v-model="currentVersion" placeholder="草稿版本" style="width: 140px" :disabled="!versions.length" @change="loadDrafts">
           <el-option v-for="v in versions" :key="v.version" :label="`v${v.version}（${v.count} 条）`" :value="v.version" />
         </el-select>
+        <el-select v-model="draftModel" placeholder="应答模型" style="width: 160px" :disabled="!pid">
+          <el-option label="自动（场景路由）" value="auto" />
+          <el-option label="云端模型" value="api" />
+          <el-option label="微调文风模型" value="finetune" />
+          <el-option label="仅模板" value="template" />
+        </el-select>
         <el-button type="primary" :disabled="!pid" :loading="genLoading" @click="generate(false)">生成草稿</el-button>
         <el-button type="warning" plain :disabled="!pid" :loading="genLoading" @click="generate(true)">生成新版本</el-button>
         <el-button type="success" plain :disabled="!pid" :loading="asyncLoading" @click="generateAsync">后台生成</el-button>
+        <el-button :disabled="!pid || genLoading" :loading="abLoading" @click="generateCompare">对比生成（云端 vs 微调）</el-button>
         <el-button :disabled="!pid || versions.length < 2" @click="openCompare">版本对比</el-button>
         <el-button :disabled="!pid || !versions.length" @click="openPreview()">组装预览</el-button>
         <el-button type="success" :disabled="!pid || !versions.length" @click="openSign">签发版本</el-button>
         <el-button :disabled="!pid || !versions.length" :loading="exporting" @click="exportDocx()">导出Word</el-button>
       </div>
-      <div class="hint">生成新版本会基于当前自查结果重新生成全部应答段落；签发后生成不可变快照，供预览与导出。</div>
+      <div class="hint">生成新版本会基于当前自查结果重新生成全部应答段落；可切换应答模型（云端 / 微调文风）对比效果；签发后生成不可变快照，供预览与导出。</div>
     </el-card>
 
     <el-card style="margin-top: 12px">
@@ -28,8 +35,8 @@
         <el-table-column prop="item_no" label="条目号" width="100" />
         <el-table-column prop="requirement" label="招标要求" min-width="240" show-overflow-tooltip />
         <el-table-column prop="content" label="应答内容" min-width="380" show-overflow-tooltip />
-        <el-table-column prop="source" label="来源" width="100">
-          <template #default="{ row }"><el-tag size="small" type="info">{{ row.source }}</el-tag></template>
+        <el-table-column prop="source" label="来源" width="110">
+          <template #default="{ row }"><el-tag size="small" type="info">{{ SOURCE_LABEL[row.source] || row.source }}</el-tag></template>
         </el-table-column>
         <el-table-column prop="version" label="版本" width="80">
           <template #default="{ row }"><el-tag size="small">v{{ row.version }}</el-tag></template>
@@ -128,9 +135,9 @@
             <el-button size="small" :disabled="previewPage >= preview.pages - 1" @click="previewPage++">下一页</el-button>
           </div>
         </div>
-        <div v-if="preview.sections[previewPage]" class="paper">
-          <h2>{{ preview.sections[previewPage].title }}</h2>
-          <p v-for="(p, idx) in preview.sections[previewPage].paragraphs" :key="idx">{{ p }}</p>
+        <div v-if="previewCurrent" class="paper">
+          <h2>{{ previewCurrent.title }}</h2>
+          <p v-for="(p, idx) in previewCurrent.paragraphs" :key="idx">{{ p }}</p>
         </div>
       </div>
     </el-dialog>
@@ -153,7 +160,7 @@
 </template>
 
 <script setup>
-import { onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import request from '../../api/request'
 
@@ -166,8 +173,22 @@ const signedVersions = ref([])
 const loading = ref(false)
 const genLoading = ref(false)
 const asyncLoading = ref(false)
+const abLoading = ref(false)
+const draftModel = ref('auto')
 let asyncTimer = null
 const exporting = ref(false)
+const SOURCE_LABEL = {
+  template: '模板',
+  llm: '云端模型',
+  finetune: '微调文风',
+  asset: '历史资产',
+}
+const previewCurrent = computed(() => {
+  const data = preview.value
+  if (!data) return null
+  if (Array.isArray(data.page_list) && data.page_list.length) return data.page_list[previewPage.value] || null
+  return data.sections?.[previewPage.value] || null
+})
 
 const compareDialog = ref(false)
 const compareLeft = ref(null)
@@ -187,7 +208,10 @@ const COMPARE_LABEL = { added: '新增', removed: '删除', changed: '修改', s
 const COMPARE_TYPE = { added: 'success', removed: 'danger', changed: 'warning', same: 'info' }
 
 const fmtTime = (t) => (t ? new Date(t).toLocaleString('zh-CN') : '-')
-const fmtSources = (sources) => Object.entries(sources || {}).map(([k, v]) => `${k} ${v}`).join('、') || '-'
+const fmtSources = (sources) =>
+  Object.entries(sources || {})
+    .map(([k, v]) => `${SOURCE_LABEL[k] || k} ${v}`)
+    .join('、') || '-'
 
 async function loadProjects() {
   const data = await request.get('/projects', { params: { page_size: 100 } })
@@ -239,23 +263,52 @@ async function loadSigned() {
   signedVersions.value = Array.isArray(data) ? data : []
 }
 
-async function generate(newVersion) {
+async function generate(newVersion, model = draftModel.value, silent = false) {
   genLoading.value = true
   try {
-    const data = await request.post(`/projects/${pid.value}/drafts/generate`, { new_version: newVersion }, { timeout: 600000 })
+    const data = await request.post(
+      `/projects/${pid.value}/drafts/generate`,
+      { new_version: newVersion, model },
+      { timeout: 600000 }
+    )
     if (!data.created) ElMessage.warning('没有可生成的草稿（需先完成符合性自查且存在符合/部分符合项）')
-    else ElMessage.success(`已生成 v${data.version} 共 ${data.created} 段`)
+    else if (!silent) ElMessage.success(`已生成 v${data.version} 共 ${data.created} 段`)
     currentVersion.value = data.version || currentVersion.value
     await loadAll()
+    return data
   } finally {
     genLoading.value = false
+  }
+}
+
+async function generateCompare() {
+  abLoading.value = true
+  try {
+    const apiRes = await generate(true, 'api', true)
+    const ftRes = await generate(true, 'finetune', true)
+    const left = apiRes?.version
+    const right = ftRes?.version
+    ElMessage.success(`已生成对比版本：云端 v${left} / 微调 v${right}`)
+    if (left && right && left !== right) {
+      compareLeft.value = left
+      compareRight.value = right
+      compareResult.value = await request.get(`/projects/${pid.value}/drafts/compare`, {
+        params: { left, right },
+      })
+      compareDialog.value = true
+    }
+  } finally {
+    abLoading.value = false
   }
 }
 
 async function generateAsync() {
   asyncLoading.value = true
   try {
-    const job = await request.post(`/projects/${pid.value}/drafts/generate-async`, { new_version: true })
+    const job = await request.post(`/projects/${pid.value}/drafts/generate-async`, {
+      new_version: true,
+      model: draftModel.value,
+    })
     ElMessage.success(`已提交后台任务 #${job.id}，由 worker 生成`)
     clearInterval(asyncTimer)
     asyncTimer = setInterval(async () => {

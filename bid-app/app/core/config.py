@@ -30,7 +30,10 @@ class Settings(BaseSettings):
     # CHROMA_PATH=":ephemeral:" 时用内存模式（测试）。均不可用时 RAG 静默降级。
     CHROMA_URL: str = ""
     CHROMA_PATH: str = "./chroma_data"
-    # Embedding 模型（sentence-transformers）；为空时用内置确定性 HashEmbedding 保底
+    # Embedding 统一网关入口（PRD/架构：由 model-gateway 统一提供向量化，失败回退本地模型）
+    EMBEDDING_GATEWAY_URL: str = "http://127.0.0.1:8004/embeddings"
+    EMBEDDING_GATEWAY_TIMEOUT: float = 30.0
+    # 本地兜底 Embedding 模型（sentence-transformers）；为空时用内置确定性 HashEmbedding 保底
     EMBEDDING_MODEL: str = "BAAI/bge-small-zh-v1.5"
     # 可选：CrossEncoder 重排模型（如 BAAI/bge-reranker-base）；为空时关闭重排
     RERANK_MODEL: str = ""

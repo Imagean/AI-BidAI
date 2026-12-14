@@ -71,7 +71,8 @@ def startup():
                 from app.rag.vector_store import _get_embed_fn, get_client
 
                 if get_client() is not None:
-                    _get_embed_fn()
+                    # 触发一次真实向量化，连带预热 model-gateway 本地 Embedding 模型
+                    _get_embed_fn()(["初始化预热"])
             except Exception:  # noqa: BLE001 RAG 不可用时静默降级
                 pass
 

@@ -14,6 +14,8 @@ import re
 import threading
 import time
 
+import httpx
+
 from app.core.config import get_settings
 
 logger = logging.getLogger(__name__)
@@ -30,8 +32,8 @@ _client_failed_at = 0.0
 _embed_model = None
 _reranker = None
 _rerank_unavailable = False
-# 并行判定分支会同时首次触发初始化，加锁避免重复加载模型/客户端
-_INIT_LOCK = threading.Lock()
+# 并行判定分支会同时首次触发初始化，加锁避免重复加载模型/客户端（可重入：网关回退本地时嵌套调用）
+_INIT_LOCK = threading.RLock()
 
 
 # ---------- Embedding ----------
@@ -69,24 +71,69 @@ class STEncodeFunction:
         return [[float(x) for x in vec] for vec in vecs]
 
 
+def _get_local_embed_fn():
+    """本地兜底：EMBEDDING_MODEL 非空时懒加载 sentence-transformers，失败回退 HashEmbedding。"""
+    model_name = get_settings().EMBEDDING_MODEL
+    if model_name:
+        try:
+            from sentence_transformers import SentenceTransformer
+
+            return STEncodeFunction(SentenceTransformer(model_name))
+        except Exception as exc:  # noqa: BLE001 模型缺失/下载失败 → 保底
+            logger.warning(f"Embedding 模型 {model_name} 加载失败，回退 HashEmbedding: {exc}")
+    return HashEmbeddingFunction()
+
+
+class GatewayEncodeFunction:
+    """统一走 model-gateway /embeddings；网关不可用时回退本地 Embedding。"""
+
+    def __init__(self, url: str, fallback_factory, timeout: float = 30.0):
+        self.url = url
+        self._fallback_factory = fallback_factory
+        self._fallback = None
+        self.timeout = timeout
+
+    def _fallback_fn(self):
+        if self._fallback is None:
+            self._fallback = self._fallback_factory()
+        return self._fallback
+
+    def __call__(self, input: list[str]) -> list[list[float]]:  # noqa: A002
+        try:
+            settings = get_settings()
+            headers = {"X-API-Key": settings.GATEWAY_API_KEY} if settings.GATEWAY_API_KEY else None
+            resp = httpx.post(
+                self.url,
+                json={"texts": list(input), "scene": "embedding"},
+                headers=headers,
+                timeout=self.timeout,
+            )
+            resp.raise_for_status()
+            data = (resp.json().get("data") or {})
+            vectors = data.get("embeddings")
+            if not vectors or len(vectors) != len(input):
+                raise ValueError("embedding 响应长度不匹配")
+            return [[float(x) for x in vec] for vec in vectors]
+        except Exception as exc:  # noqa: BLE001 降级到本地
+            logger.warning(f"网关 Embedding 调用失败，回退本地 Embedding: {exc}")
+            return self._fallback_fn()(input)
+
+
 def _get_embed_fn():
-    """EMBEDDING_MODEL 非空时懒加载 sentence-transformers，失败回退 HashEmbedding。"""
+    """Embedding 入口：优先 model-gateway 统一网关，失败自动回退本地模型/Hash。"""
     global _embed_model
     if _embed_model is not None:
         return _embed_model
     with _INIT_LOCK:
         if _embed_model is not None:
             return _embed_model
-        model_name = get_settings().EMBEDDING_MODEL
-        if model_name:
-            try:
-                from sentence_transformers import SentenceTransformer
-
-                _embed_model = STEncodeFunction(SentenceTransformer(model_name))
-                return _embed_model
-            except Exception as exc:  # noqa: BLE001 模型缺失/下载失败 → 保底
-                logger.warning(f"Embedding 模型 {model_name} 加载失败，回退 HashEmbedding: {exc}")
-        _embed_model = HashEmbeddingFunction()
+        settings = get_settings()
+        if settings.EMBEDDING_GATEWAY_URL and settings.APP_ENV != "test":
+            _embed_model = GatewayEncodeFunction(
+                settings.EMBEDDING_GATEWAY_URL, _get_local_embed_fn, settings.EMBEDDING_GATEWAY_TIMEOUT
+            )
+        else:
+            _embed_model = _get_local_embed_fn()
         return _embed_model
 
 

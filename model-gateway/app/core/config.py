@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     LOCAL_LLM_BASE_URL: str = "http://127.0.0.1:8005/v1"
     LOCAL_LLM_MODEL: str = "qwen2.5-7b-bidstyle"
     LOCAL_LLM_API_KEY: str = "local"
+    # 统一 Embedding 入口：本地 sentence-transformers 模型（为空或测试环境时回退 API/stub）
+    LOCAL_EMBEDDING_MODEL: str = "BAAI/bge-small-zh-v1.5"
     # 服务级鉴权：非空时要求请求头 X-API-Key 匹配（/health 豁免）
     GATEWAY_API_KEY: str = ""
     DATABASE_URL: str = "sqlite:///./gateway.db"

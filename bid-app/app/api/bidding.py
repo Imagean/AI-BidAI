@@ -12,7 +12,6 @@ from datetime import date, datetime
 from pathlib import Path
 from urllib.parse import quote
 
-import httpx
 from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -22,8 +21,27 @@ from sqlalchemy.orm import Session
 from app.api.auth import write_audit
 from app.core.config import get_settings
 from app.core.deps import get_current_user, require_admin
+from app.core.llm import llm_chat as _llm_chat
+from app.core.llm import parse_llm_array, parse_llm_object
+from app.core.money import (
+    AMOUNT_BAND_LABELS,
+    AMOUNT_BANDS,
+    amount_band,
+    parse_amount_wan,
+)
 from app.core.platform_config import DEFAULT_CONFIGS, get_config_value, list_configs
 from app.db.session import get_db
+from app.services.check import (
+    CERT_LEVELS,
+    LAW_CATEGORY_KEYWORDS,
+    _attr,
+    _judge_requirement,
+    _llm_check_verdicts,
+    _match_cert,
+    _pick_law,
+    _rag_law_text,
+    _select_law_text,
+)
 from app.models.bidding import (
     AnswerAsset,
     AnswerAssetMeta,
@@ -60,6 +78,13 @@ router = APIRouter(prefix="/api", tags=["bidding"])
 
 DOCX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
+# 统一金额工具（历史函数名保留给内部调用与测试）
+_amount_band = amount_band
+
+
+def _amount_wan(text: str | None) -> float | None:
+    return parse_amount_wan(text)
+
 
 # ---------- 通用辅助 ----------
 def _get_project(db: Session, project_id: int) -> TenderProject:
@@ -69,24 +94,7 @@ def _get_project(db: Session, project_id: int) -> TenderProject:
     return project
 
 
-def _llm_chat(prompt: str, timeout: float = 60.0, scene: str = "default") -> str | None:
-    """调用 model-gateway 的 LLM 能力；scene 决定 F19 场景路由，失败静默返回 None。"""
-    if not settings.LLM_API_KEY:
-        return None
-    try:
-        resp = httpx.post(
-            settings.LLM_GATEWAY_URL,
-            json={"messages": [{"role": "user", "content": prompt}], "scene": scene},
-            headers={"X-API-Key": settings.GATEWAY_API_KEY} if settings.GATEWAY_API_KEY else None,
-            timeout=timeout,
-        )
-        resp.raise_for_status()
-        payload = resp.json()
-        data = payload.get("data") or {}
-        return data.get("content") or None
-    except Exception:  # noqa: BLE001 静默回退规则引擎
-        logger.warning("LLM gateway 调用失败，回退规则引擎")
-        return None
+# _llm_chat 由 app.core.llm 统一提供（保持模块内可 monkeypatch 的全局名）
 
 
 # ---------- RAG 向量同步（Chroma 四集合，失败静默降级） ----------
@@ -146,15 +154,8 @@ def _llm_extract_requirements(chunks) -> list[dict] | None:
     raw = _llm_chat(prompt, timeout=120.0, scene="extract")
     if not raw:
         return None
-    # 容错解析：截取第一个 [ 到最后一个 ]
-    start, end = raw.find("["), raw.rfind("]")
-    if start < 0 or end <= start:
-        return None
-    try:
-        import json
-
-        arr = json.loads(raw[start : end + 1])
-    except (ValueError, TypeError):
+    arr = parse_llm_array(raw)
+    if arr is None:
         return None
     valid_cats = {"qualification", "performance", "finance", "tech", "formal", "score"}
     valid_natures = {"star", "star_inferred", "normal"}
@@ -284,6 +285,11 @@ def _unwrap_imported_text(raw: str) -> tuple[int, str]:
 
 @router.post("/files/{file_id}/parse", response_model=ApiResponse)
 def parse_tender_file(file_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return ApiResponse(data=parse_tender_file_service(file_id, user, db))
+
+
+def parse_tender_file_service(file_id: int, user: User, db: Session) -> dict:
+    """解析文件（API 路由与后台任务共用）。"""
     tender_file = db.get(TenderFile, file_id)
     if tender_file is None:
         raise HTTPException(status_code=404, detail="文件不存在")
@@ -385,7 +391,7 @@ def parse_tender_file(file_id: int, user: User = Depends(get_current_user), db: 
         "parse.completed",
         {"file_id": file_id, "project_id": tender_file.project_id, "file_name": tender_file.file_name, "chunks": chunk_count},
     )
-    return ApiResponse(data={"chunks": chunk_count, "quality": quality})
+    return {"chunks": chunk_count, "quality": quality}
 
 
 @router.get("/files/{file_id}/quality", response_model=ApiResponse)
@@ -454,6 +460,20 @@ def _star_patterns(rules: dict | None) -> tuple[re.Pattern, re.Pattern]:
     return direct_re, inferred_re
 
 
+def _enforce_star_nature(
+    nature: str,
+    content: str,
+    direct_re: re.Pattern = STAR_RE,
+    inferred_re: re.Pattern = STAR_INFERRED_RE,
+) -> str:
+    """★条款双通道：规则关键词命中强制标星，优先级高于 LLM 分类（PRD F4）。"""
+    if direct_re.search(content or ""):
+        return "star"
+    if nature == "normal" and inferred_re.search(content or ""):
+        return "star_inferred"
+    return nature if nature in ("star", "star_inferred", "normal") else "normal"
+
+
 def _classify_line(
     line: str,
     direct_re: re.Pattern = STAR_RE,
@@ -492,6 +512,11 @@ def _classify_line(
 
 @router.post("/files/{file_id}/extract", response_model=ApiResponse)
 def extract_requirements(file_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return ApiResponse(data=extract_requirements_service(file_id, user, db))
+
+
+def extract_requirements_service(file_id: int, user: User, db: Session) -> dict:
+    """抽取要求项（API 路由与后台任务共用）。"""
     tender_file = db.get(TenderFile, file_id)
     if tender_file is None:
         raise HTTPException(status_code=404, detail="文件不存在")
@@ -532,7 +557,7 @@ def extract_requirements(file_id: int, user: User = Depends(get_current_user), d
                     project_id=project_id,
                     file_id=file_id,
                     item_no=f"R{seq:03d}",
-                    clause_nature=it["clause_nature"],
+                    clause_nature=_enforce_star_nature(it["clause_nature"], content, direct_re, inferred_re),
                     category=it["category"],
                     content=content,
                     source_page=it["source_page"],
@@ -577,7 +602,7 @@ def extract_requirements(file_id: int, user: User = Depends(get_current_user), d
     _sync_tender_chunks(db, project_id)  # 招标侧切片入向量库（失败静默）
     _sync_project_tasks(db, project_id)  # 生成"确认抽取要求"待办
     write_audit(db, user, "create", "requirement_item", f"抽取要求 {seq} 条（mode={mode}，文件 {file_id}）")
-    return ApiResponse(data={"count": seq, "mode": mode})
+    return {"count": seq, "mode": mode}
 
 
 class RequirementPatch(BaseModel):
@@ -669,31 +694,6 @@ def batch_confirm_requirements(
 
 
 # ---------- 3. 项目快评 ----------
-CERT_LEVELS = ("特级", "一级", "二级", "三级", "甲级", "乙级")
-
-
-def _match_cert(req_content: str, certs: list[CompanyCert]) -> CompanyCert | None:
-    """资质要求与企业证书做包含匹配：优先等级词命中，其次泛“资质/证书”命中；过期证书不参与匹配。"""
-    levels = [lv for lv in CERT_LEVELS if lv in req_content]
-    today = date.today()
-    for cert in certs:
-        valid_until = _attr(cert, "valid_until")
-        if isinstance(valid_until, str):
-            # LangGraph state 中的证书是可序列化 dict，日期为 ISO 字符串
-            try:
-                valid_until = date.fromisoformat(valid_until[:10]) if valid_until else None
-            except ValueError:
-                valid_until = None
-        if valid_until and valid_until < today:
-            continue
-        name = _attr(cert, "cert_name") or ""
-        if levels and any(lv in name for lv in levels):
-            return cert
-        if not levels and ("资质" in req_content) and ("资质" in name or "证书" in name):
-            return cert
-    return None
-
-
 def _risk_for_star_count(star_count: int, rules: dict | None) -> tuple[str, str, str]:
     """按 F16 风险规则返回 (等级key, 内部短标签, 说明)；规则非法时回退内置三级阈值。"""
     levels: list[tuple[int, str, str, str]] = []
@@ -930,171 +930,7 @@ def delete_performance(
 
 
 # ---------- 5. 符合性自查 ----------
-def _judge_requirement(
-    req: RequirementItem,
-    certs: list[CompanyCert],
-    performances: list[CompanyPerformance],
-    db: Session | None = None,
-    precheck_names: set[str] | None = None,
-) -> tuple[str, str, str, str]:
-    """单条要求判定，返回 (verdict, judge_path, reason, company_evidence)。"""
-    category = req.category
-    threshold = int(req.judge_value) if (req.judge_value or "").isdigit() else 0
-
-    if req.judge_type == "numeric":
-        if threshold <= 0:
-            return "insufficient", "calc", "要求中的数值阈值无法解析，请人工判定", ""
-        if category == "performance":
-            count = len(performances)
-            evidence = f"企业业绩库共 {count} 条业绩（要求不少于 {threshold} 个）"
-            if count >= threshold:
-                return "pass", "calc", f"业绩数量 {count} 满足不少于 {threshold} 的要求", evidence
-            if count > 0:
-                return "partial", "calc", f"业绩数量 {count} 不足 {threshold}，需补充业绩或争取澄清", evidence
-            return "fail", "calc", "企业业绩库为空，无法满足业绩数量要求", evidence
-        if category == "qualification":
-            cert = _match_cert(req.content, certs)
-            if cert:
-                return "pass", "calc", "资质证书匹配", _attr(cert, "cert_name")
-            return "insufficient", "calc", "资质数量要求暂无法自动比对，请人工判定", ""
-        return "insufficient", "calc", f"{category} 类数值要求暂无自动比对资料，请人工判定", ""
-
-    if category == "qualification":
-        if not certs:
-            return "insufficient", "calc", "企业资质库为空，请先录入资质证书", ""
-        cert = _match_cert(req.content, certs)
-        if cert:
-            return "pass", "calc", "资质证书匹配", _attr(cert, "cert_name")
-        return "fail", "calc", "资质库中未找到匹配等级/名称的证书", "; ".join(str(_attr(c, "cert_name")) for c in certs[:5])
-
-    if category == "performance":
-        if not performances:
-            return "insufficient", "rag", "企业业绩库为空，请先录入业绩", ""
-        hit = [
-            _attr(p, "project_name")
-            for p in performances
-            if any(w and w in str(_attr(p, "project_name")) for w in re.findall(r"[\u4e00-\u9fa5]{2,6}", req.content))
-        ]
-        evidence = "; ".join(hit[:3]) if hit else "; ".join(str(_attr(p, "project_name")) for p in performances[:3])
-        return "pass", "calc", "存在可对应的企业业绩", evidence
-
-    if category == "formal":
-        name = f"响应：{req.content[:60]}"
-        exists = (
-            db.query(PrecheckItem)
-            .filter(PrecheckItem.project_id == req.project_id, PrecheckItem.item_name == name)
-            .first()
-            if db is not None
-            else name in (precheck_names or set())
-        )
-        if not exists:
-            if db is not None:
-                db.add(PrecheckItem(project_id=req.project_id, item_name=name, auto_check=True, auto_result="unknown"))
-                db.commit()
-            return "insufficient", "rag", "形式要求已生成废标检查项，请在废标清单中人工核对", ""
-        return "insufficient", "rag", "形式要求已生成废标检查项，请在废标清单中人工核对", ""
-
-    # RAG 路径：企业材料向量库语义检索（tech 等无精确规则可走的类别）
-    from app.rag import query as rag_query
-
-    hits = rag_query("company", req.content, n=3, min_similarity=0.35)
-    if hits:
-        names = "；".join(f"{h['metadata'].get('kind', '材料')}：{h['document'][:40]}" for h in hits[:2])
-        return "partial", "rag", f"企业资料库语义匹配到相关材料（相似度 {hits[0]['similarity']:.2f}），建议人工确认", names
-    return "insufficient", "rag", "暂无自动判定规则，且企业资料库未匹配到相关材料，需人工或 LLM 辅助判定", ""
-
-
-CHECK_PROMPT = """你是招投标符合性审查专家。对照"企业资料"，逐条判定每项投标要求是否满足。
-verdict 只能取：pass（资料明确满足）/ partial（部分满足或有差距）/ fail（明确不满足）/ insufficient（资料不足以判定）。
-reason 用80字内说明判定依据；company_evidence 只能引用【企业资料】清单中实际出现的材料名称，没有则空字符串。
-判定纪律（必须遵守）：
-1. 只依据【企业资料】判定，禁止臆测资料的存在或内容；
-2. 要求涉及的材料在【企业资料】中不存在时，一律判 insufficient，不得判 partial 或 pass；
-3. 材料存在但关键信息缺失（如有效期、金额、编号）时判 partial，并在 reason 说明缺什么；
-4. 形式类要求（签字盖章/密封/份数）判定为 insufficient 并在 reason 提示需递交前人工核对。
-只输出JSON数组，不要解释或代码块：
-[{"content": "要求原文前20字", "verdict": "...", "reason": "...", "company_evidence": "..."}]"""
-
-
-def _attr(obj, name, default=""):
-    """兼容 ORM 对象与 dict/Proxy。"""
-    if isinstance(obj, dict):
-        return obj.get(name, default)
-    return getattr(obj, name, default)
-
-
-def _llm_check_verdicts(
-    requirements: list[RequirementItem],
-    certs: list[CompanyCert],
-    performances: list[CompanyPerformance],
-    staff_certs: list | None = None,
-    profile: dict | None = None,
-) -> dict[int, dict]:
-    """批量 LLM 判定，返回 {requirement_id: {verdict, reason, company_evidence}}；失败返回空 dict。"""
-    if not settings.LLM_API_KEY:
-        return {}
-    cert_lines = [
-        f"- {_attr(c, 'cert_name')}（{_attr(c, 'cert_level')}，有效期至{_attr(c, 'valid_until') or '未知'}）" for c in certs
-    ] or ["-（空）"]
-    perf_lines = [
-        f"- {_attr(p, 'project_name')}（合同额{_attr(p, 'contract_amount') or '未知'}，签订{_attr(p, 'sign_date') or '未知'}，"
-        f"{'已验收' if _attr(p, 'acceptance') else '未验收'}）"
-        for p in performances
-    ] or ["-（空）"]
-    staff_lines = [
-        f"- {_attr(s, 'staff_name')}：{_attr(s, 'cert_name')}（证书号 {_attr(s, 'cert_no') or '未知'}，"
-        f"有效期至{_attr(s, 'valid_until') or '未知'}）"
-        for s in (staff_certs or [])
-    ] or ["-（空）"]
-    profile_lines = []
-    if profile:
-        profile_lines = [
-            f"- 企业名称：{profile.get('company_name') or '未填写'}",
-            f"- 注册资本：{profile.get('registered_capital') or '未填写'}",
-            f"- 上年营业收入：{profile.get('revenue_last_year') or '未填写'}",
-            f"- 总资产：{profile.get('total_assets') or '未填写'}",
-            f"- 员工人数：{profile.get('employees') or 0}",
-            f"- 银行资信：{profile.get('bank_credit') or '未填写'}",
-        ]
-    req_lines = [f"{i+1}. {r.content[:120]}" for i, r in enumerate(requirements)]
-    prompt = (
-        f"{CHECK_PROMPT}\n\n【企业资料-资质证书】\n" + "\n".join(cert_lines)
-        + "\n【企业资料-人员证书】\n" + "\n".join(staff_lines)
-        + "\n【企业资料-基本信息/财务】\n" + ("\n".join(profile_lines) if profile_lines else "-（空）")
-        + "\n【企业资料-业绩】\n" + "\n".join(perf_lines)
-        + "\n【投标要求】\n" + "\n".join(req_lines)
-    )
-    raw = _llm_chat(prompt, timeout=180.0, scene="judge")
-    if not raw:
-        return {}
-    start, end = raw.find("["), raw.rfind("]")
-    if start < 0 or end <= start:
-        return {}
-    try:
-        import json
-
-        arr = json.loads(raw[start : end + 1])
-    except (ValueError, TypeError):
-        return {}
-    valid_verdicts = {"pass", "partial", "fail", "insufficient"}
-    out: dict[int, dict] = {}
-    for it in arr if isinstance(arr, list) else []:
-        if not isinstance(it, dict):
-            continue
-        verdict = it.get("verdict")
-        content_key = str(it.get("content", "")).strip()
-        if verdict not in valid_verdicts or not content_key:
-            continue
-        # 按"要求原文前20字"匹配回 requirement
-        for r in requirements:
-            if r.content[:20] == content_key or content_key in r.content[:40]:
-                out[r.id] = {
-                    "verdict": verdict,
-                    "reason": str(it.get("reason", ""))[:200],
-                    "company_evidence": str(it.get("company_evidence", ""))[:300],
-                }
-                break
-    return out
+# 判定逻辑位于 app.services.check（供路由与 LangGraph 流水线共用）
 
 
 class CheckRunBody(BaseModel):
@@ -1203,7 +1039,9 @@ def _run_check_sync(project_id: int, user: User, db: Session):
     db.query(CheckResult).filter(CheckResult.project_id == project_id).delete()
     summary = {"total": 0, "pass": 0, "partial": 0, "fail": 0, "insufficient": 0}
 
-    llm_targets = [r for r in requirements if r.category != "formal"]
+    llm_targets = [
+        r for r in requirements if r.category != "formal" and r.judge_type != "numeric"
+    ]
     llm_verdicts = _llm_check_verdicts(llm_targets, certs, performances, staff_certs, profile)
     mode = "llm+rules" if llm_verdicts else "rules"
 
@@ -1226,7 +1064,8 @@ def _run_check_sync(project_id: int, user: User, db: Session):
     verify_warnings = 0
 
     for req in requirements:
-        if req.category != "formal" and req.id in llm_verdicts:
+        deterministic = req.category == "formal" or req.judge_type == "numeric"
+        if not deterministic and req.id in llm_verdicts:
             v = llm_verdicts[req.id]
             verdict, judge_path = v["verdict"], "llm"
             reason, evidence = v["reason"], v["company_evidence"]
@@ -1301,73 +1140,6 @@ def resume_check(
             "report_version": result.get("report_version"),
         }
     )
-
-
-LAW_CATEGORY_KEYWORDS = {
-    "qualification": ["资格", "资质", "许可证"],
-    "performance": ["业绩", "履约", "类似项目"],
-    "finance": ["财务", "保证金", "资金"],
-    "formal": ["投标文件", "签章", "密封", "份数"],
-    "tech": ["技术", "参数", "标准"],
-    "service": ["服务", "售后", "响应"],
-    "price": ["报价", "价格", "最高限价"],
-    "score": ["评标", "评分", "中标", "报价"],
-}
-
-
-_LAW_RAG_CACHE: dict[str, str] = {}
-
-
-def _rag_law_text(category: str, content: str) -> str:
-    """法规库语义检索（失败或无命中返回空串，回退关键词匹配）。"""
-    key = f"{category}|{(content or '')[:40]}"
-    if key in _LAW_RAG_CACHE:
-        return _LAW_RAG_CACHE[key]
-    text = ""
-    try:
-        from app.rag import query as rag_query
-
-        hits = rag_query("law", content or category, n=1, min_similarity=0.25)
-        if hits:
-            hit = hits[0]
-            meta = hit.get("metadata") or {}
-            name = str(meta.get("law_name") or "").strip()
-            article = str(meta.get("article_no") or "").strip()
-            body = str(hit.get("document") or "").strip()
-            if body:
-                text = f"{name}{article}：{body[:120]}"
-    except Exception:  # noqa: BLE001 RAG 不可用时静默回退
-        text = ""
-    _LAW_RAG_CACHE[key] = text
-    return text
-
-
-def _select_law_text(laws: list[dict], category: str, content: str) -> str:
-    """为单条要求匹配最相关法规：优先法规 RAG 检索，失败回退关键词打分。"""
-    rag_text = _rag_law_text(category, content)
-    if rag_text:
-        return rag_text
-    if not laws:
-        return ""
-    words = list(LAW_CATEGORY_KEYWORDS.get(category, []))
-    words += [w for w in re.findall(r"[\u4e00-\u9fa5]{2,6}", content or "")[:8] if w not in words]
-    best, best_score = None, 0
-    for law in laws:
-        text = f"{law.get('law_name', '')}{law.get('content', '')}"
-        score = sum(1 for word in words if word in text)
-        if score > best_score:
-            best, best_score = law, score
-    if best is None:
-        return ""
-    return f"{best.get('law_name', '')}{best.get('article_no', '')}：{str(best.get('content', ''))[:120]}"
-
-
-def _pick_law(db: Session, category: str, content: str) -> str:
-    laws = [
-        {"law_name": law.law_name, "article_no": law.article_no, "content": law.content}
-        for law in db.query(LawDoc).all()
-    ]
-    return _select_law_text(laws, category, content)
 
 
 @router.get("/projects/{project_id}/check/pending", response_model=ApiResponse)
@@ -1643,17 +1415,15 @@ def _estimate_subjective(item: ScoreItem, db: Session) -> tuple[float, float, st
             f"【企业资料】\n{materials}"
         )
         raw = _llm_chat(prompt, timeout=60.0, scene="score")
-        if raw:
-            start, end = raw.find("{"), raw.rfind("}")
-            if 0 <= start < end:
-                try:
-                    obj = json.loads(raw[start : end + 1])
-                    lo = min(max(float(obj.get("est_min", fallback_ratio)), 0.0), 1.0)
-                    hi = min(max(float(obj.get("est_max", fallback_ratio)), lo), 1.0)
-                    reason = str(obj.get("reason", ""))[:80]
-                    return lo, hi, f"LLM 预估归因：{reason}" if reason else "LLM 预估"
-                except (ValueError, TypeError):
-                    pass
+        obj = parse_llm_object(raw)
+        if obj:
+            try:
+                lo = min(max(float(obj.get("est_min", fallback_ratio)), 0.0), 1.0)
+                hi = min(max(float(obj.get("est_max", fallback_ratio)), lo), 1.0)
+                reason = str(obj.get("reason", ""))[:80]
+                return lo, hi, f"LLM 预估归因：{reason}" if reason else "LLM 预估"
+            except (ValueError, TypeError):
+                pass
     ratio = fallback_ratio
     note = (
         f"企业资料库语义匹配度 {hits[0]['similarity']:.2f}（命中 {len(hits)} 条材料）"
@@ -1664,22 +1434,8 @@ def _estimate_subjective(item: ScoreItem, db: Session) -> tuple[float, float, st
 
 
 def _parse_amount_wan(text: str | None) -> float:
-    """把“5000万元 / 1.2亿元 / 5000000元”等表述统一换算为万元。"""
-    if not text:
-        return 0.0
-    cleaned = str(text).replace(",", "").replace("，", "").replace(" ", "")
-    match = re.search(r"(\d+(?:\.\d+)?)\s*(亿元|亿|万元|万|元)?", cleaned)
-    if not match:
-        return 0.0
-    value = float(match.group(1))
-    unit = match.group(2) or ""
-    if unit in ("亿元", "亿"):
-        return value * 10000
-    if unit in ("万元", "万"):
-        return value
-    if unit == "元":
-        return value / 10000
-    return value
+    """把“5000万元 / 1.2亿元 / 5000000元”等表述统一换算为万元（失败返回 0）。"""
+    return parse_amount_wan(text) or 0.0
 
 
 CERT_LEVEL_RANK = {level: idx for idx, level in enumerate(CERT_LEVELS)}
@@ -1795,13 +1551,9 @@ def extract_score_model(project_id: int, user: User = Depends(get_current_user),
     raw = _llm_chat(SCORE_EXTRACT_PROMPT.format(text=text), timeout=180.0, scene="score")
     if not raw:
         raise HTTPException(status_code=502, detail="LLM 抽取失败，请重试或手工录入")
-    start, end = raw.find("{"), raw.rfind("}")
-    if start < 0 or end <= start:
+    payload = parse_llm_object(raw)
+    if payload is None:
         raise HTTPException(status_code=502, detail="LLM 返回格式异常，请重试或手工录入")
-    try:
-        payload = json.loads(raw[start : end + 1])
-    except (ValueError, TypeError):
-        raise HTTPException(status_code=502, detail="LLM 返回 JSON 解析失败，请重试或手工录入")
 
     items = [i for i in (payload.get("items") or []) if isinstance(i, dict) and float(i.get("max_score") or 0) > 0]
     if not items:
@@ -2453,6 +2205,8 @@ DRAFT_PROMPT = """你是投标文件编写专家。请针对下面的招标要�
 
 class DraftGenerateIn(BaseModel):
     new_version: bool = False
+    # auto=跟随场景路由 / api=云端模型 / finetune=本地微调文风模型 / template=仅模板
+    model: str = Field(default="auto", pattern="^(auto|api|finetune|template)$")
 
 
 @router.post("/projects/{pid}/drafts/generate", response_model=ApiResponse)
@@ -2462,6 +2216,20 @@ def drafts_generate(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    data = drafts_generate_service(
+        pid,
+        bool(body and body.new_version),
+        body.model if body else "auto",
+        user,
+        db,
+    )
+    return ApiResponse(data=data)
+
+
+def drafts_generate_service(
+    pid: int, new_version: bool, model: str, user: User, db: Session
+) -> dict:
+    """生成应答草稿（API 路由与后台任务共用），支持切换 API/微调文风模型（PRD F9）。"""
     _get_project(db, pid)
     results = (
         db.query(CheckResult)
@@ -2471,7 +2239,6 @@ def drafts_generate(
     all_drafts = db.query(BidDraft).filter(BidDraft.project_id == pid).all()
     existing_req_ids = {d.requirement_id for d in all_drafts if d.requirement_id is not None}
     latest_version = max((d.version for d in all_drafts), default=0)
-    new_version = bool(body and body.new_version)
     target_version = latest_version + 1 if new_version else (latest_version or 1)
     answer_templates = {
         str(t.get("category")): str(t.get("template") or "")
@@ -2479,6 +2246,7 @@ def drafts_generate(
         if isinstance(t, dict) and t.get("category")
     }
     created = 0
+    sources: dict[str, int] = {}
     for r in results:
         if not new_version and r.requirement_id in existing_req_ids:
             continue
@@ -2499,7 +2267,12 @@ def drafts_generate(
         asset_hits = rag_query("assets", req.content, n=1, min_similarity=0.4)
         if asset_hits and asset_hits[0]["metadata"].get("won"):
             asset_text = f"历史中标应答「{asset_hits[0]['metadata'].get('title', '')}」：{asset_hits[0]['document'][:200]}"
-        if settings.LLM_API_KEY:
+        if model != "template" and settings.LLM_API_KEY:
+            kwargs: dict = {"timeout": 90.0, "scene": "draft"}
+            if model == "finetune":
+                kwargs["provider"] = "local"
+            elif model == "api":
+                kwargs["provider"] = "api"
             llm_text = _llm_chat(
                 DRAFT_PROMPT.format(
                     content=req.content[:500],
@@ -2508,13 +2281,12 @@ def drafts_generate(
                     evidence=(r.company_evidence or "未提供")[:300],
                     asset=asset_text or "无",
                 ),
-                timeout=90.0,
-                scene="draft",
+                **kwargs,
             )
             if llm_text and len(llm_text.strip()) >= 20:
                 content = llm_text.strip()
-                source = "llm"
-        if source != "llm":
+                source = "finetune" if model == "finetune" else "llm"
+        if source not in ("llm", "finetune"):
             if asset_text:
                 source = "asset"
                 content += f"\n参考{asset_text}"
@@ -2523,9 +2295,19 @@ def drafts_generate(
         db.add(BidDraft(project_id=pid, requirement_id=req.id, content=content, version=target_version, source=source))
         existing_req_ids.add(r.requirement_id)
         created += 1
+        sources[source] = sources.get(source, 0) + 1
     db.commit()
-    write_audit(db, user, "create", "bid_draft", f"项目 {pid} 生成草稿 {created} 段（版本 v{target_version}）")
-    return ApiResponse(data={"created": created, "version": target_version, "new_version": new_version})
+    write_audit(
+        db, user, "create", "bid_draft",
+        f"项目 {pid} 生成草稿 {created} 段（版本 v{target_version}，模型 {model}）",
+    )
+    return {
+        "created": created,
+        "version": target_version,
+        "new_version": new_version,
+        "model": model,
+        "sources": sources,
+    }
 
 
 def _draft_rows(db: Session, pid: int, version: int | None = None) -> list[BidDraft]:
@@ -2643,14 +2425,142 @@ def drafts_compare(
     return ApiResponse(data={"left": left, "right": right, "summary": summary, "items": items})
 
 
-def _assemble_sections(project: TenderProject, drafts: list[BidDraft], db: Session) -> list[dict]:
-    """按投标文件常用格式组装章节：投标函 / 资格证明 / 商务应答 / 技术应答 / 报价文件。
+FORMAT_HEADING_RE = re.compile(r"^格式[一二三四五六七八九十百\d]+[：:]\s*(.*)$")
+FORMAT_TOC_RE = re.compile(r"^[一二三四五六七八九十]+[、.．]\s*(.+)$")
+_FORMAT_NOISE_PREFIX = ("（以下", "(以下", "附件", "注：", "注:", "说明：", "说明:")
 
-    每个章节带章节号，供预览目录与 Word 自动目录使用。
-    """
+_CATEGORY_CHAPTER_HINTS = {
+    "tech": ("技术", "方案", "服务", "质量", "实施", "售后", "响应表"),
+    "performance": ("业绩", "商务", "资格", "证明", "响应"),
+    "qualification": ("资格", "资质", "证明", "声明", "授权", "营业执照", "承诺", "封面"),
+    "finance": ("财务", "承诺", "商务", "报价", "声明", "证明"),
+    "formal": ("承诺", "响应", "投标函", "证明", "授权", "声明", "封面", "目录"),
+    "score": ("报价", "开标", "分项", "一览表", "技术", "商务"),
+}
+
+
+def _clean_format_title(title: str) -> str:
+    text = re.sub(r"^[《【（(\s]+|[》】）)\s]+$", "", (title or "").strip())
+    text = re.sub(r"[（(]如适用[）)]", "", text)
+    return text.strip(" ：:、.。")[:60]
+
+
+def _extract_format_chapters(db: Session, project_id: int) -> list[str]:
+    """从招标文件「投标文件格式」章节解析格式清单标题（PRD F11）。"""
+    file_ids = [f.id for f in db.query(TenderFile).filter(TenderFile.project_id == project_id).all()]
+    if not file_ids:
+        return []
+    chunks = (
+        db.query(TenderChunk)
+        .filter(TenderChunk.file_id.in_(file_ids))
+        .order_by(TenderChunk.id)
+        .all()
+    )
+    lines: list[str] = []
+    for chunk in chunks:
+        chapter = chunk.chapter or ""
+        if "格式" not in chapter or "评标" in chapter:
+            continue
+        lines.extend(line.strip() for line in (chunk.content or "").splitlines() if line.strip())
+    if not lines:
+        return []
+    titles: list[str] = []
+    index = 0
+    while index < len(lines):
+        match = FORMAT_HEADING_RE.match(lines[index])
+        if match:
+            title = match.group(1).strip()
+            cursor = index + 1
+            while not title and cursor < len(lines):
+                candidate = lines[cursor].strip()
+                cursor += 1
+                if candidate.startswith(_FORMAT_NOISE_PREFIX):
+                    continue
+                if "，" in candidate or candidate.endswith("。"):
+                    continue
+                if len(candidate) <= 40 and not re.match(r"^(致|日期|编号|投标人|供应商|年\s*月)", candidate):
+                    title = candidate
+                    break
+            clean = _clean_format_title(title)
+            if len(clean) >= 2 and clean not in titles and not clean.startswith("以下"):
+                titles.append(clean)
+            index = cursor if cursor > index else index + 1
+            continue
+        index += 1
+    if len(titles) < 2:
+        # 退化：部分文件目录页直接列出「一、投标函」等
+        toc: list[str] = []
+        started = False
+        for line in lines:
+            if line.endswith("投标文件目录"):
+                started = True
+                continue
+            if not started:
+                continue
+            match = FORMAT_TOC_RE.match(line)
+            if match:
+                clean = _clean_format_title(match.group(1))
+                if len(clean) >= 2 and clean not in toc:
+                    toc.append(clean)
+            elif toc and len(line) > 30:
+                break
+        if len(toc) >= 2:
+            titles = toc
+    return titles[:40]
+
+
+def _assemble_sections(project: TenderProject, drafts: list[BidDraft], db: Session) -> list[dict]:
+    """按招标文件「投标文件格式」章节组装；未解析到格式章节时回退常用五章格式。"""
     certs = db.query(CompanyCert).all()
     staff_certs = db.query(CompanyStaffCert).all()
     reqs = _requirement_map(db, drafts)
+    cert_lines = [f"{c.cert_name}（{c.cert_level or '等级见证书'}，有效期至 {c.valid_until or '见证书'}）" for c in certs]
+    cert_lines += [f"人员证书：{s.staff_name} {s.cert_name}（{s.valid_until or '有效期见证书'}）" for s in staff_certs]
+
+    format_titles = _extract_format_chapters(db, project.id)
+    if format_titles:
+        sections = [{"no": idx, "title": title, "paragraphs": []} for idx, title in enumerate(format_titles, 1)]
+        for d in drafts:
+            req = reqs.get(d.requirement_id) if d.requirement_id else None
+            prefix = f"{req.item_no} " if req else ""
+            paragraph = f"{prefix}{d.content}"
+            category = req.category if req else "tech"
+            hints = _CATEGORY_CHAPTER_HINTS.get(category, _CATEGORY_CHAPTER_HINTS["tech"])
+            target = None
+            for hint in hints:
+                target = next((i for i, sec in enumerate(sections) if hint in sec["title"]), None)
+                if target is not None:
+                    break
+            if target is None and req is not None:
+                words = re.findall(r"[\u4e00-\u9fa5]{2,6}", req.content or "")
+                best, best_score = None, 0
+                for i, sec in enumerate(sections):
+                    score = sum(1 for word in words[:8] if word in sec["title"])
+                    if score > best_score:
+                        best, best_score = i, score
+                target = best
+            if target is None:
+                target = 0
+            sections[target]["paragraphs"].append(paragraph)
+        # 投标函固定开场；资格/证明材料章节附证书清单
+        letter = next((sec for sec in sections if "投标函" in sec["title"]), None)
+        if letter is not None:
+            letter["paragraphs"].insert(
+                0,
+                f"致招标人：我方已仔细研读《{project.name}》招标文件全部内容，自愿参加本项目投标，并完全接受招标文件的各项要求。",
+            )
+        if cert_lines:
+            cert_sec = next(
+                (sec for sec in sections if any(k in sec["title"] for k in ("资格", "证明", "资质"))),
+                None,
+            )
+            if cert_sec is not None:
+                cert_sec["paragraphs"] = cert_lines + cert_sec["paragraphs"]
+        for sec in sections:
+            if not sec["paragraphs"]:
+                sec["paragraphs"] = [f"（按招标文件格式要求编制：{sec['title']}）"]
+        return sections
+
     business, tech = [], []
     for d in drafts:
         req = reqs.get(d.requirement_id) if d.requirement_id else None
@@ -2660,8 +2570,6 @@ def _assemble_sections(project: TenderProject, drafts: list[BidDraft], db: Sessi
             business.append(paragraph)
         else:
             tech.append(paragraph)
-    cert_lines = [f"{c.cert_name}（{c.cert_level or '等级见证书'}，有效期至 {c.valid_until or '见证书'}）" for c in certs]
-    cert_lines += [f"人员证书：{s.staff_name} {s.cert_name}（{s.valid_until or '有效期见证书'}）" for s in staff_certs]
     return [
         {
             "no": 1,
@@ -2691,6 +2599,47 @@ def _assemble_sections(project: TenderProject, drafts: list[BidDraft], db: Sessi
             "paragraphs": ["（报价表、开标一览表及分项报价详见报价文件，大小写金额须一致）"],
         },
     ]
+
+
+def _paginate_sections(
+    sections: list[dict], max_chars: int = 600, max_paragraphs: int = 6
+) -> list[dict]:
+    """按段落长度把章节切分为网页预览页（保留章节号与续页标记）。"""
+    pages: list[dict] = []
+    for section in sections:
+        paras = [str(p) for p in (section.get("paragraphs") or [])] or [""]
+        current: list[str] = []
+        size = 0
+        first = True
+        for para in paras:
+            if current and (len(current) >= max_paragraphs or size + len(para) > max_chars):
+                pages.append(
+                    {
+                        "page_no": len(pages) + 1,
+                        "section_no": section.get("no"),
+                        "section_title": section.get("title", ""),
+                        "title": f"第{section.get('no')}章 {section.get('title', '')}" + ("" if first else "（续）"),
+                        "paragraphs": current,
+                        "continued": not first,
+                    }
+                )
+                current = []
+                size = 0
+                first = False
+            current.append(para)
+            size += len(para)
+        if current:
+            pages.append(
+                {
+                    "page_no": len(pages) + 1,
+                    "section_no": section.get("no"),
+                    "section_title": section.get("title", ""),
+                    "title": f"第{section.get('no')}章 {section.get('title', '')}" + ("" if first else "（续）"),
+                    "paragraphs": current,
+                    "continued": not first,
+                }
+            )
+    return pages
 
 
 def _docx_response(project: TenderProject, sections: list[dict], suffix: str = ""):
@@ -2809,13 +2758,15 @@ def preview_bid_doc(
         if row is None:
             raise HTTPException(status_code=404, detail=f"签发版本 v{signed_version} 不存在")
         sections = json.loads(row.sections_json or "[]")
+        page_list = _paginate_sections(sections)
         return ApiResponse(
             data={
                 "mode": "signed",
                 "version": row.version,
                 "draft_version": row.draft_version,
                 "note": row.note,
-                "pages": len(sections),
+                "pages": len(page_list),
+                "page_list": page_list,
                 "toc": [
                     {"no": sec.get("no", idx), "title": sec.get("title", "")}
                     for idx, sec in enumerate(sections, 1)
@@ -2827,11 +2778,13 @@ def preview_bid_doc(
     if not drafts:
         raise HTTPException(status_code=400, detail="暂无可预览的草稿，请先生成应答草稿")
     sections = _assemble_sections(project, drafts, db)
+    page_list = _paginate_sections(sections)
     return ApiResponse(
         data={
             "mode": "draft",
             "version": max(d.version for d in drafts),
-            "pages": len(sections),
+            "pages": len(page_list),
+            "page_list": page_list,
             "toc": [
                 {"no": sec.get("no", idx), "title": sec.get("title", "")}
                 for idx, sec in enumerate(sections, 1)
@@ -2867,7 +2820,6 @@ def export_bid_doc(
 
 # ---------- 9. 历史标书资产与中标率（F10） ----------
 ASSET_META_FIELDS = ("industry", "amount_wan", "qualification", "strategy")
-AMOUNT_BANDS = ["100万以下", "100-500万", "500-1000万", "1000万以上"]
 
 
 class AssetIn(BaseModel):
@@ -2914,18 +2866,6 @@ def _asset_payload(asset: AnswerAsset, meta: AnswerAssetMeta | None) -> dict:
     }
 
 
-def _amount_band(amount_wan: float) -> str:
-    if not amount_wan or amount_wan <= 0:
-        return ""
-    if amount_wan < 100:
-        return AMOUNT_BANDS[0]
-    if amount_wan < 500:
-        return AMOUNT_BANDS[1]
-    if amount_wan < 1000:
-        return AMOUNT_BANDS[2]
-    return AMOUNT_BANDS[3]
-
-
 def _winrate_rows(assets: list[AnswerAsset], metas: dict[int, AnswerAssetMeta], key_fn) -> list[dict]:
     groups: dict[str, dict] = {}
     for asset in assets:
@@ -2963,7 +2903,7 @@ def asset_winrate(user: User = Depends(get_current_user), db: Session = Depends(
     by_qualification = _winrate_rows(assets, metas, lambda a, m: m.qualification if m else "")
     by_strategy = _winrate_rows(assets, metas, lambda a, m: m.strategy if m else "")
     by_amount_band = _winrate_rows(assets, metas, lambda a, m: _amount_band(m.amount_wan) if m else "")
-    band_order = {band: idx for idx, band in enumerate(AMOUNT_BANDS)}
+    band_order = {band: idx for idx, band in enumerate(AMOUNT_BAND_LABELS)}
     by_amount_band.sort(key=lambda r: band_order.get(r["key"], 99))
     for rows in (by_industry, by_qualification, by_strategy):
         rows.sort(key=lambda r: (-r["total"], -r["win_rate"]))
@@ -3260,32 +3200,6 @@ def competitors_summary(user: User = Depends(get_current_user), db: Session = De
 
 
 # ---------- 11.1 中标率统计看板（PRD F13/F18：按行业/金额区间关联分析） ----------
-def _amount_wan(text: str) -> float | None:
-    """从金额文本解析万元数值："320万元"→320，"1.2亿"→12000，"850,000元"→85。"""
-    t = (text or "").replace(",", "").replace("，", "")
-    m = re.search(r"(\d+(?:\.\d+)?)\s*(亿元|亿|万元|万|元)?", t)
-    if not m:
-        return None
-    value = float(m.group(1))
-    unit = m.group(2) or "元"
-    if "亿" in unit:
-        return value * 10000
-    if "万" in unit:
-        return value
-    return value / 10000
-
-
-AMOUNT_BANDS = [(0, 100, "100万以下"), (100, 500, "100-500万"), (500, 1000, "500-1000万"), (1000, float("inf"), "1000万以上")]
-
-
-def _amount_band(amount_wan: float) -> str:
-    """按万元金额返回所属区间标签（左闭右开，超界归入最后一档）。"""
-    for lo, hi, label in AMOUNT_BANDS:
-        if lo <= amount_wan < hi:
-            return label
-    return AMOUNT_BANDS[-1][2]
-
-
 @router.get("/competitors/winrate", response_model=ApiResponse)
 def competitors_winrate(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """中标结构分析：行业分布、金额区间分布、头部中标单位份额。"""
@@ -3746,14 +3660,7 @@ _AGENT_TOOLS_DOC = """
 
 
 def _json_object(text: str) -> dict | None:
-    start, end = text.find("{"), text.rfind("}")
-    if start < 0 or end <= start:
-        return None
-    try:
-        value = json.loads(text[start : end + 1])
-        return value if isinstance(value, dict) else None
-    except (ValueError, TypeError):
-        return None
+    return parse_llm_object(text)
 
 
 def _agent_react_reply(message: str, user: User, db: Session):

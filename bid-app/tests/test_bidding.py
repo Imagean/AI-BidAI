@@ -546,12 +546,16 @@ def test_check_llm_path(pipeline, auth_headers, client, monkeypatch):
     # pipeline 夹具只做解析不抽取，这里先抽取再自查
     resp = client.post(f"/api/files/{pipeline['fid']}/extract", headers=auth_headers)
     assert resp.status_code == 200, resp.text
-    # 抽取完成后再启用 LLM 判定桩（bidding 与 graph 两个模块各自的 settings 快照都要打桩）
+    # 抽取完成后再启用 LLM 判定桩（graph / services / core 各自的 settings 或函数引用都要打桩）
     from app.graph import check_pipeline as graph_mod
+    from app.services import check as check_service
+    from app.core import llm as llm_core
 
     monkeypatch.setattr(bidding.settings, "LLM_API_KEY", "test-key")
     monkeypatch.setattr(graph_mod.settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(check_service.settings, "LLM_API_KEY", "test-key")
     monkeypatch.setattr(bidding, "_llm_chat", fake_llm_chat)
+    monkeypatch.setattr(llm_core, "llm_chat", fake_llm_chat)
     resp = client.post(f"/api/projects/{pipeline['pid']}/check/run", headers=auth_headers)
     assert resp.status_code == 200, resp.text
     data = resp.json()["data"]
@@ -995,4 +999,163 @@ def test_async_check_job(pipeline, client, auth_headers):
     assert detail["result"]["total"] >= 1
     progress = client.get(f"/api/projects/{pid}/check/progress", headers=auth_headers).json()["data"]
     assert progress["status"] == "done"
+
+
+# ---------- Code-review 修复回归 ----------
+def test_numeric_requirement_exact_calc_even_with_llm(pipeline, client, auth_headers, monkeypatch):
+    """F6：数值类要求不被 LLM 批量判定覆盖，始终走精确计算路径。"""
+    import json
+
+    from app.api import bidding
+    from app.core import llm as llm_core
+    from app.graph import check_pipeline as graph_mod
+    from app.services import check as check_service
+
+    pid, fid = pipeline["pid"], pipeline["fid"]
+    client.post(f"/api/files/{fid}/extract", headers=auth_headers)
+    reqs = client.get(f"/api/projects/{pid}/requirements", headers=auth_headers).json()["data"]["items"]
+    numeric = next(r for r in reqs if r["judge_type"] == "numeric")
+    canned = json.dumps(
+        [
+            {"content": r["content"][:20], "verdict": "pass", "reason": "LLM判定", "company_evidence": "x"}
+            for r in reqs
+        ],
+        ensure_ascii=False,
+    )
+
+    def fake_llm_chat(prompt, timeout=60.0, scene="default", provider=""):
+        return canned if "符合性审查专家" in prompt else "[]"
+
+    monkeypatch.setattr(bidding.settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(graph_mod.settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(check_service.settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(bidding, "_llm_chat", fake_llm_chat)
+    monkeypatch.setattr(llm_core, "llm_chat", fake_llm_chat)
+
+    resp = client.post(f"/api/projects/{pid}/check/run", headers=auth_headers)
+    assert resp.status_code == 200, resp.text
+    report = client.get(f"/api/projects/{pid}/check/report", headers=auth_headers).json()["data"]
+    item = next(i for i in report["items"] if i["requirement_id"] == numeric["id"])
+    assert item["judge_path"] == "calc"
+    assert "LLM判定" not in item["reason"]
+
+
+def test_star_rule_enforced_on_llm_extracted_requirement(client, auth_headers, monkeypatch):
+    """F4：★条款双通道，LLM 漏标星时规则关键词强制标 star。"""
+    from app.api import bidding
+
+    pid = client.post("/api/projects", headers=auth_headers, json={"name": "星标规则测试项目"}).json()["data"]["id"]
+    pdf = _make_pdf(["★投标人须具备一级资质", "投标人须提供近三年类似业绩"])
+    fid = client.post(
+        f"/api/projects/{pid}/files", headers=auth_headers, files={"file": ("star.pdf", pdf, "application/pdf")}
+    ).json()["data"]["id"]
+    assert client.post(f"/api/files/{fid}/parse", headers=auth_headers).status_code == 200
+
+    canned = (
+        '[{"content":"★投标人须具备一级资质","clause_nature":"normal","category":"qualification",'
+        '"judge_type":"document","judge_value":""},'
+        '{"content":"投标人须提供近三年类似业绩","clause_nature":"normal","category":"performance",'
+        '"judge_type":"document","judge_value":""}]'
+    )
+    monkeypatch.setattr(bidding.settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(bidding, "_llm_chat", lambda *a, **kw: canned)
+    resp = client.post(f"/api/files/{fid}/extract", headers=auth_headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["data"]["mode"] == "llm+rules"
+    items = client.get(f"/api/projects/{pid}/requirements", headers=auth_headers).json()["data"]["items"]
+    star_item = next(i for i in items if "★" in i["content"])
+    assert star_item["clause_nature"] == "star"
+
+
+def test_draft_model_switch_and_finetune_source(pipeline, client, auth_headers, monkeypatch):
+    """F9：草稿生成支持切换模板/云端/微调文风模型。"""
+    from app.api import bidding
+
+    pid = pipeline["pid"]
+    resp = client.post(
+        f"/api/projects/{pid}/drafts/generate",
+        headers=auth_headers,
+        json={"new_version": True, "model": "template"},
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]
+    assert data["model"] == "template"
+    assert data["sources"].get("template") == data["created"]
+
+    seen = {}
+
+    def fake_llm_chat(prompt, timeout=60.0, scene="default", provider=""):
+        seen["scene"], seen["provider"] = scene, provider
+        return "我方已充分理解并完全响应招标文件该项要求，具备相应资质与业绩，并承诺按招标文件要求执行。"
+
+    monkeypatch.setattr(bidding.settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(bidding, "_llm_chat", fake_llm_chat)
+    resp = client.post(
+        f"/api/projects/{pid}/drafts/generate",
+        headers=auth_headers,
+        json={"new_version": True, "model": "finetune"},
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]
+    assert data["sources"].get("finetune") == data["created"]
+    assert seen == {"scene": "draft", "provider": "local"}
+
+
+def test_format_chapter_assembly_and_pagination(pipeline, client, auth_headers):
+    """F11：按招标文件「投标文件格式」章节组装，并返回真实分页 page_list。"""
+    from app.api.bidding import _paginate_sections
+    from app.db.session import SessionLocal
+    from app.models.bidding import BidDraft, CheckResult, RequirementItem
+    from app.models.tender import TenderProject
+
+    pid = client.post("/api/projects", headers=auth_headers, json={"name": "格式章节组装测试"}).json()["data"]["id"]
+    pdf = _make_pdf(["第六章 投标文件格式与要求", "格式一：", "投标函", "格式二：", "开标一览表"])
+    fid = client.post(
+        f"/api/projects/{pid}/files", headers=auth_headers, files={"file": ("fmt.pdf", pdf, "application/pdf")}
+    ).json()["data"]["id"]
+    assert client.post(f"/api/files/{fid}/parse", headers=auth_headers).status_code == 200
+
+    with SessionLocal() as db:
+        assert db.get(TenderProject, pid) is not None
+        req = RequirementItem(
+            project_id=pid,
+            file_id=fid,
+            item_no="R001",
+            clause_nature="normal",
+            category="qualification",
+            content="投标人须具备一级资质",
+            source_page=1,
+            source_quote="投标人须具备一级资质",
+            judge_type="document",
+            judge_value="",
+        )
+        db.add(req)
+        db.flush()
+        db.add(
+            CheckResult(
+                project_id=pid,
+                requirement_id=req.id,
+                verdict="pass",
+                judge_path="calc",
+                reason="资质匹配",
+                tender_quote="投标人须具备一级资质",
+                company_evidence="一级资质证书",
+            )
+        )
+        db.add(BidDraft(project_id=pid, requirement_id=req.id, content="我方具备一级资质并完全响应", version=1, source="template"))
+        db.commit()
+
+    preview = client.get(
+        f"/api/projects/{pid}/bid-doc/preview", headers=auth_headers, params={"draft_version": 1}
+    ).json()["data"]
+    assert [s["title"] for s in preview["sections"]] == ["投标函", "开标一览表"]
+    assert preview["pages"] == len(preview["page_list"]) >= 2
+    all_paragraphs = " ".join(p for page in preview["page_list"] for p in page["paragraphs"])
+    assert "我方具备一级资质并完全响应" in all_paragraphs
+
+    pages = _paginate_sections([{"no": 1, "title": "长章节", "paragraphs": ["内容" * 150] * 6}])
+    assert len(pages) > 1
+    assert any("（续）" in p["title"] for p in pages[1:])
+    assert [p["page_no"] for p in pages] == list(range(1, len(pages) + 1))
+
 

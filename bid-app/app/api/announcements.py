@@ -16,7 +16,8 @@ from sqlalchemy.orm import Session
 from app.api.auth import write_audit
 from app.core.config import get_settings
 from app.core.deps import get_current_user
-from app.core.platform_config import get_config_value
+from app.core.llm import llm_chat, parse_llm_object
+from app.core.platform_config import DEFAULT_CONFIGS, get_config_value
 from app.core.timeutil import local_to_utc
 from app.db.session import get_db
 from app.models.tender import Announcement, BidCalendar, Opportunity, TenderProject
@@ -243,12 +244,10 @@ def convert_to_project(
 # ---------- AI 商机匹配（PRD F1：画像比对 + 匹配度评分） ----------
 import re as _re
 
-from app.api.bidding import _llm_chat
-
 
 def _match_weights(profile: dict | None) -> dict[str, float]:
-    """F16 商机画像权重，非法值回退默认（合计 100）。"""
-    default = {"cert": 40, "performance": 30, "industry": 10, "region": 10, "budget": 5, "deadline": 5}
+    """F16 商机画像权重，非法值回退 F16 默认配置（单一来源，合计 100）。"""
+    default = DEFAULT_CONFIGS["opportunity_profile"]["value"]["weights"]
     raw = (profile or {}).get("weights") or {}
     weights = {}
     for key, default_value in default.items():
@@ -318,22 +317,18 @@ def _match_opportunity(a: Announcement, certs: list, performances: list, profile
             f"【企业资质画像】\n{cert_lines}\n【近年业绩】\n{perf_lines}\n"
             f"【公告】标题：{a.title}；地区：{a.region}；行业：{a.industry}；预算：{a.budget}；摘要：{a.summary or '无'}"
         )
-        raw = _llm_chat(prompt, timeout=60.0, scene="opportunity")
-        if raw:
-            start, end = raw.find("{"), raw.rfind("}")
-            if 0 <= start < end:
-                try:
-                    import json
-
-                    obj = json.loads(raw[start : end + 1])
-                    llm_score = min(max(int(obj.get("score", score)), 0), 100)
-                    # LLM 分与规则分加权融合（规则 40% + LLM 60%），保证确定性下界
-                    score = round(score * 0.4 + llm_score * 0.6)
-                    llm_reason = str(obj.get("reason", ""))[:120]
-                    if llm_reason:
-                        reason = f"AI 评估：{llm_reason}（规则分佐证：{reason}）"
-                except (ValueError, TypeError):
-                    pass
+        raw = llm_chat(prompt, timeout=60.0, scene="opportunity")
+        obj = parse_llm_object(raw)
+        if obj:
+            try:
+                llm_score = min(max(int(obj.get("score", score)), 0), 100)
+                # LLM 分与规则分加权融合（规则 40% + LLM 60%），保证确定性下界
+                score = round(score * 0.4 + llm_score * 0.6)
+                llm_reason = str(obj.get("reason", ""))[:120]
+                if llm_reason:
+                    reason = f"AI 评估：{llm_reason}（规则分佐证：{reason}）"
+            except (ValueError, TypeError):
+                pass
 
     a.match_score = score
     a.match_reason = reason

@@ -32,6 +32,19 @@ def test_hash_embedding_deterministic():
     assert cos(va, vb) > 0.1
 
 
+def test_gateway_embedding_fallback_to_local(monkeypatch):
+    """统一 Embedding 网关不可用时，自动回退本地 HashEmbedding。"""
+    from app.rag import vector_store as vs
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("gateway down")
+
+    monkeypatch.setattr(vs.httpx, "post", boom)
+    fn = vs.GatewayEncodeFunction("http://127.0.0.1:8004/embeddings", vs.HashEmbeddingFunction)
+    vectors = fn(["投标人须具备一级资质"])
+    assert len(vectors) == 1 and len(vectors[0]) == 256
+
+
 def test_vector_store_upsert_query():
     from app.rag import reset_client, upsert, query, COLLECTIONS
 

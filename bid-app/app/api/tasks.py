@@ -19,6 +19,7 @@ class TaskIn(BaseModel):
 
 class DraftTaskIn(BaseModel):
     new_version: bool = False
+    model: str = Field(default="auto", pattern="^(auto|api|finetune|template)$")
 
 
 @router.post("/jobs", response_model=ApiResponse)
@@ -99,7 +100,12 @@ def generate_drafts_async(
     with SessionLocal() as db:
         if db.get(TenderProject, project_id) is None:
             raise HTTPException(status_code=404, detail="项目不存在")
-    payload = {"project_id": project_id, "user_id": user.id, "new_version": bool(body and body.new_version)}
+    payload = {
+        "project_id": project_id,
+        "user_id": user.id,
+        "new_version": bool(body and body.new_version),
+        "model": body.model if body else "auto",
+    }
     return ApiResponse(data=queue.enqueue("draft_generate", payload))
 
 

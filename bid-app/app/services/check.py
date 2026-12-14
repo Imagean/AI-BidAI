@@ -1,0 +1,264 @@
+"""符合性自查领域服务：单条判定、LLM 批量判定、企业资质匹配与法规引用。
+
+从 app.api.bidding 拆出，供 HTTP 路由与 LangGraph 流水线共用（避免流水线反向依赖 API 层）。
+"""
+import re
+from datetime import date
+
+from app.core import llm
+from app.core.config import get_settings
+from app.core.llm import parse_llm_array
+from app.models.bidding import CompanyCert, CompanyPerformance, PrecheckItem
+
+settings = get_settings()
+
+CERT_LEVELS = ("特级", "一级", "二级", "三级", "甲级", "乙级")
+
+CHECK_PROMPT = """你是招投标符合性审查专家。对照"企业资料"，逐条判定每项投标要求是否满足。
+verdict 只能取：pass（资料明确满足）/ partial（部分满足或有差距）/ fail（明确不满足）/ insufficient（资料不足以判定）。
+reason 用80字内说明判定依据；company_evidence 只能引用【企业资料】清单中实际出现的材料名称，没有则空字符串。
+判定纪律（必须遵守）：
+1. 只依据【企业资料】判定，禁止臆测资料的存在或内容；
+2. 要求涉及的材料在【企业资料】中不存在时，一律判 insufficient，不得判 partial 或 pass；
+3. 材料存在但关键信息缺失（如有效期、金额、编号）时判 partial，并在 reason 说明缺什么；
+4. 形式类要求（签字盖章/密封/份数）判定为 insufficient 并在 reason 提示需递交前人工核对。
+只输出JSON数组，不要解释或代码块：
+[{"content": "要求原文前20字", "verdict": "...", "reason": "...", "company_evidence": "..."}]"""
+
+
+def _attr(obj, name, default=""):
+    """兼容 ORM 对象与 dict/Proxy。"""
+    if isinstance(obj, dict):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def _match_cert(req_content: str, certs: list[CompanyCert]) -> CompanyCert | None:
+    """资质要求与企业证书做包含匹配：优先等级词命中，其次泛“资质/证书”命中；过期证书不参与匹配。"""
+    levels = [lv for lv in CERT_LEVELS if lv in req_content]
+    today = date.today()
+    for cert in certs:
+        valid_until = _attr(cert, "valid_until")
+        if isinstance(valid_until, str):
+            # LangGraph state 中的证书是可序列化 dict，日期为 ISO 字符串
+            try:
+                valid_until = date.fromisoformat(valid_until[:10]) if valid_until else None
+            except ValueError:
+                valid_until = None
+        if valid_until and valid_until < today:
+            continue
+        name = _attr(cert, "cert_name") or ""
+        if levels and any(lv in name for lv in levels):
+            return cert
+        if not levels and ("资质" in req_content) and ("资质" in name or "证书" in name):
+            return cert
+    return None
+
+
+def _judge_requirement(
+    req,
+    certs: list[CompanyCert],
+    performances: list[CompanyPerformance],
+    db=None,
+    precheck_names: set[str] | None = None,
+) -> tuple[str, str, str, str]:
+    """单条要求判定，返回 (verdict, judge_path, reason, company_evidence)。"""
+    category = req.category
+    threshold = int(req.judge_value) if (req.judge_value or "").isdigit() else 0
+
+    if req.judge_type == "numeric":
+        if threshold <= 0:
+            return "insufficient", "calc", "要求中的数值阈值无法解析，请人工判定", ""
+        if category == "performance":
+            count = len(performances)
+            evidence = f"企业业绩库共 {count} 条业绩（要求不少于 {threshold} 个）"
+            if count >= threshold:
+                return "pass", "calc", f"业绩数量 {count} 满足不少于 {threshold} 的要求", evidence
+            if count > 0:
+                return "partial", "calc", f"业绩数量 {count} 不足 {threshold}，需补充业绩或争取澄清", evidence
+            return "fail", "calc", "企业业绩库为空，无法满足业绩数量要求", evidence
+        if category == "qualification":
+            cert = _match_cert(req.content, certs)
+            if cert:
+                return "pass", "calc", "资质证书匹配", _attr(cert, "cert_name")
+            return "insufficient", "calc", "资质数量要求暂无法自动比对，请人工判定", ""
+        return "insufficient", "calc", f"{category} 类数值要求暂无自动比对资料，请人工判定", ""
+
+    if category == "qualification":
+        if not certs:
+            return "insufficient", "calc", "企业资质库为空，请先录入资质证书", ""
+        cert = _match_cert(req.content, certs)
+        if cert:
+            return "pass", "calc", "资质证书匹配", _attr(cert, "cert_name")
+        return "fail", "calc", "资质库中未找到匹配等级/名称的证书", "; ".join(str(_attr(c, "cert_name")) for c in certs[:5])
+
+    if category == "performance":
+        if not performances:
+            return "insufficient", "rag", "企业业绩库为空，请先录入业绩", ""
+        hit = [
+            _attr(p, "project_name")
+            for p in performances
+            if any(w and w in str(_attr(p, "project_name")) for w in re.findall(r"[\u4e00-\u9fa5]{2,6}", req.content))
+        ]
+        evidence = "; ".join(hit[:3]) if hit else "; ".join(str(_attr(p, "project_name")) for p in performances[:3])
+        return "pass", "calc", "存在可对应的企业业绩", evidence
+
+    if category == "formal":
+        name = f"响应：{req.content[:60]}"
+        exists = (
+            db.query(PrecheckItem)
+            .filter(PrecheckItem.project_id == req.project_id, PrecheckItem.item_name == name)
+            .first()
+            if db is not None
+            else name in (precheck_names or set())
+        )
+        if not exists:
+            if db is not None:
+                db.add(PrecheckItem(project_id=req.project_id, item_name=name, auto_check=True, auto_result="unknown"))
+                db.commit()
+            return "insufficient", "rag", "形式要求已生成废标检查项，请在废标清单中人工核对", ""
+        return "insufficient", "rag", "形式要求已生成废标检查项，请在废标清单中人工核对", ""
+
+    # RAG 路径：企业材料向量库语义检索（tech 等无精确规则可走的类别）
+    from app.rag import query as rag_query
+
+    hits = rag_query("company", req.content, n=3, min_similarity=0.35)
+    if hits:
+        names = "；".join(f"{h['metadata'].get('kind', '材料')}：{h['document'][:40]}" for h in hits[:2])
+        return "partial", "rag", f"企业资料库语义匹配到相关材料（相似度 {hits[0]['similarity']:.2f}），建议人工确认", names
+    return "insufficient", "rag", "暂无自动判定规则，且企业资料库未匹配到相关材料，需人工或 LLM 辅助判定", ""
+
+
+def _llm_check_verdicts(
+    requirements: list,
+    certs: list,
+    performances: list,
+    staff_certs: list | None = None,
+    profile: dict | None = None,
+) -> dict[int, dict]:
+    """批量 LLM 判定，返回 {requirement_id: {verdict, reason, company_evidence}}；失败返回空 dict。"""
+    if not settings.LLM_API_KEY:
+        return {}
+    cert_lines = [
+        f"- {_attr(c, 'cert_name')}（{_attr(c, 'cert_level')}，有效期至{_attr(c, 'valid_until') or '未知'}）" for c in certs
+    ] or ["-（空）"]
+    perf_lines = [
+        f"- {_attr(p, 'project_name')}（合同额{_attr(p, 'contract_amount') or '未知'}，签订{_attr(p, 'sign_date') or '未知'}，"
+        f"{'已验收' if _attr(p, 'acceptance') else '未验收'}）"
+        for p in performances
+    ] or ["-（空）"]
+    staff_lines = [
+        f"- {_attr(s, 'staff_name')}：{_attr(s, 'cert_name')}（证书号 {_attr(s, 'cert_no') or '未知'}，"
+        f"有效期至{_attr(s, 'valid_until') or '未知'}）"
+        for s in (staff_certs or [])
+    ] or ["-（空）"]
+    profile_lines = []
+    if profile:
+        profile_lines = [
+            f"- 企业名称：{profile.get('company_name') or '未填写'}",
+            f"- 注册资本：{profile.get('registered_capital') or '未填写'}",
+            f"- 上年营业收入：{profile.get('revenue_last_year') or '未填写'}",
+            f"- 总资产：{profile.get('total_assets') or '未填写'}",
+            f"- 员工人数：{profile.get('employees') or 0}",
+            f"- 银行资信：{profile.get('bank_credit') or '未填写'}",
+        ]
+    req_lines = [f"{i+1}. {r.content[:120]}" for i, r in enumerate(requirements)]
+    prompt = (
+        f"{CHECK_PROMPT}\n\n【企业资料-资质证书】\n" + "\n".join(cert_lines)
+        + "\n【企业资料-人员证书】\n" + "\n".join(staff_lines)
+        + "\n【企业资料-基本信息/财务】\n" + ("\n".join(profile_lines) if profile_lines else "-（空）")
+        + "\n【企业资料-业绩】\n" + "\n".join(perf_lines)
+        + "\n【投标要求】\n" + "\n".join(req_lines)
+    )
+    raw = llm.llm_chat(prompt, timeout=180.0, scene="judge")
+    arr = parse_llm_array(raw)
+    if not arr:
+        return {}
+    valid_verdicts = {"pass", "partial", "fail", "insufficient"}
+    out: dict[int, dict] = {}
+    for it in arr:
+        if not isinstance(it, dict):
+            continue
+        verdict = it.get("verdict")
+        content_key = str(it.get("content", "")).strip()
+        if verdict not in valid_verdicts or not content_key:
+            continue
+        # 按"要求原文前20字"匹配回 requirement
+        for r in requirements:
+            if r.content[:20] == content_key or content_key in r.content[:40]:
+                out[r.id] = {
+                    "verdict": verdict,
+                    "reason": str(it.get("reason", ""))[:200],
+                    "company_evidence": str(it.get("company_evidence", ""))[:300],
+                }
+                break
+    return out
+
+
+# ---------- 法规引用 ----------
+LAW_CATEGORY_KEYWORDS = {
+    "qualification": ["资格", "资质", "许可证"],
+    "performance": ["业绩", "履约", "类似项目"],
+    "finance": ["财务", "保证金", "资金"],
+    "formal": ["投标文件", "签章", "密封", "份数"],
+    "tech": ["技术", "参数", "标准"],
+    "service": ["服务", "售后", "响应"],
+    "price": ["报价", "价格", "最高限价"],
+    "score": ["评标", "评分", "中标", "报价"],
+}
+
+_LAW_RAG_CACHE: dict[str, str] = {}
+
+
+def _rag_law_text(category: str, content: str) -> str:
+    """法规库语义检索（失败或无命中返回空串，回退关键词匹配）。"""
+    key = f"{category}|{(content or '')[:40]}"
+    if key in _LAW_RAG_CACHE:
+        return _LAW_RAG_CACHE[key]
+    text = ""
+    try:
+        from app.rag import query as rag_query
+
+        hits = rag_query("law", content or category, n=1, min_similarity=0.25)
+        if hits:
+            hit = hits[0]
+            meta = hit.get("metadata") or {}
+            name = str(meta.get("law_name") or "").strip()
+            article = str(meta.get("article_no") or "").strip()
+            body = str(hit.get("document") or "").strip()
+            if body:
+                text = f"{name}{article}：{body[:120]}"
+    except Exception:  # noqa: BLE001 RAG 不可用时静默回退
+        text = ""
+    _LAW_RAG_CACHE[key] = text
+    return text
+
+
+def _select_law_text(laws: list[dict], category: str, content: str) -> str:
+    """为单条要求匹配最相关法规：优先法规 RAG 检索，失败回退关键词打分。"""
+    rag_text = _rag_law_text(category, content)
+    if rag_text:
+        return rag_text
+    if not laws:
+        return ""
+    words = list(LAW_CATEGORY_KEYWORDS.get(category, []))
+    words += [w for w in re.findall(r"[\u4e00-\u9fa5]{2,6}", content or "")[:8] if w not in words]
+    best, best_score = None, 0
+    for law in laws:
+        text = f"{law.get('law_name', '')}{law.get('content', '')}"
+        score = sum(1 for word in words if word in text)
+        if score > best_score:
+            best, best_score = law, score
+    if best is None:
+        return ""
+    return f"{best.get('law_name', '')}{best.get('article_no', '')}：{str(best.get('content', ''))[:120]}"
+
+
+def _pick_law(db, category: str, content: str) -> str:
+    from app.models.bidding import LawDoc
+
+    laws = [
+        {"law_name": law.law_name, "article_no": law.article_no, "content": law.content}
+        for law in db.query(LawDoc).all()
+    ]
+    return _select_law_text(laws, category, content)

@@ -23,8 +23,17 @@
       </div>
       <div v-if="sending" class="msg assistant"><div class="bubble">思考中…</div></div>
     </div>
+    <div v-if="attachment" class="attachment-bar">
+      <el-tag closable type="success" effect="plain" @close="attachment = null">
+        已上传：{{ attachment.name }}（{{ attachment.chars }} 字）
+      </el-tag>
+      <span class="hint">可继续针对该文件提问</span>
+    </div>
     <div class="input-bar">
-      <el-input v-model="input" placeholder="输入问题，回车发送" :disabled="sending" @keyup.enter="send" />
+      <el-upload :show-file-list="false" :http-request="uploadFile" accept=".pdf,.docx,.txt,.md">
+        <el-button :loading="uploading" :disabled="sending">上传文件</el-button>
+      </el-upload>
+      <el-input v-model="input" placeholder="输入问题，回车发送；也可先上传 PDF/Word 后提问" :disabled="sending" @keyup.enter="send" />
       <el-button type="primary" :loading="sending" @click="send">发送</el-button>
     </div>
   </el-card>
@@ -32,11 +41,14 @@
 
 <script setup>
 import { nextTick, ref } from 'vue'
+import { ElMessage } from 'element-plus'
 import request from '../../api/request'
 
 const messages = ref([])
 const input = ref('')
 const sending = ref(false)
+const uploading = ref(false)
+const attachment = ref(null)
 const boxRef = ref(null)
 
 function scrollToBottom() {
@@ -45,15 +57,35 @@ function scrollToBottom() {
   })
 }
 
+async function uploadFile(opt) {
+  const fd = new FormData()
+  fd.append('file', opt.file)
+  uploading.value = true
+  try {
+    const data = await request.post('/agent/upload', fd, { timeout: 180000 })
+    attachment.value = data
+    ElMessage.success(`已上传「${data.name}」，提取 ${data.chars} 字`)
+  } finally {
+    uploading.value = false
+  }
+}
+
 async function send() {
   const text = input.value.trim()
-  if (!text || sending.value) return
-  messages.value.push({ role: 'user', content: text })
+  if ((!text && !attachment.value) || sending.value) return
+  const file = attachment.value
+  const question = text || '请阅读并总结这个文件的关键内容。'
+  messages.value.push({
+    role: 'user',
+    content: file ? `📎 ${file.name}\n${question}` : question,
+  })
   input.value = ''
   scrollToBottom()
   sending.value = true
   try {
-    const data = await request.post('/agent/chat', { message: text })
+    const payload = { message: question }
+    if (file) payload.attachment_id = file.id
+    const data = await request.post('/agent/chat', payload, { timeout: 180000 })
     messages.value.push({
       role: 'assistant',
       content: data.reply,
@@ -88,5 +120,7 @@ async function send() {
 .msg.assistant .bubble { background: #fff; border-bottom-left-radius: 2px; box-shadow: 0 1px 2px rgba(0,0,0,.06); }
 .tools { margin-top: 4px; display: flex; gap: 4px; flex-wrap: wrap; }
 .tool-tag { cursor: default; }
-.input-bar { display: flex; gap: 10px; margin-top: 12px; }
+.input-bar { display: flex; gap: 10px; margin-top: 12px; align-items: center; }
+.attachment-bar { display: flex; gap: 10px; align-items: center; margin-top: 10px; }
+.hint { color: #909399; font-size: 12px; }
 </style>

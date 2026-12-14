@@ -427,6 +427,33 @@ def test_agent_chat_routes(pipeline, auth_headers, client):
     assert "投标助手" in resp.json()["data"]["reply"]
 
 
+def test_agent_upload_and_chat_with_attachment(client, auth_headers):
+    """F14：投标助手附件上传 + 对话携带附件上下文。"""
+    content = "投标文件须密封并加盖公章。\n项目预算 100 万元。".encode("utf-8")
+    resp = client.post(
+        "/api/agent/upload", headers=auth_headers, files={"file": ("demo.txt", content, "text/plain")}
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]
+    assert data["name"] == "demo.txt"
+    assert data["chars"] > 0
+    assert "密封" in data["preview"]
+
+    resp = client.post(
+        "/api/agent/chat",
+        headers=auth_headers,
+        json={"message": "请总结这个文件", "mode": "router", "attachment_id": data["id"]},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["data"]["attachment"]["chars"] > 0
+
+    # 不支持的格式被拒绝
+    resp = client.post(
+        "/api/agent/upload", headers=auth_headers, files={"file": ("demo.exe", b"x", "application/octet-stream")}
+    )
+    assert resp.status_code == 400
+
+
 def test_config_get_put(client, auth_headers):
     resp = client.put("/api/config/bid_preference", headers=auth_headers, json={"value": {"risk": "保守", "max_lost": 5}})
     assert resp.status_code == 200, resp.text

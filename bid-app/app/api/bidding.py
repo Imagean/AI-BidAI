@@ -6,6 +6,7 @@ import io
 import json
 import logging
 import re
+import uuid
 from collections import Counter
 from datetime import date, datetime
 from pathlib import Path
@@ -3486,6 +3487,87 @@ def project_competitor_brief(project_id: int, user: User = Depends(get_current_u
 class AgentChatIn(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
     mode: str = Field(default="auto", pattern="^(auto|router|react)$")
+    attachment_id: str = Field(default="", max_length=64)
+
+
+AGENT_UPLOAD_DIR = Path(settings.STORAGE_DIR) / "agent_uploads"
+AGENT_ATTACHMENT_MAX_CHARS = 4000
+_ATTACHMENT_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+
+
+def _extract_agent_file_text(path: Path) -> str:
+    """解析投标助手上传文件：PDF / Word / 纯文本。"""
+    suffix = path.suffix.lower()
+    if suffix == ".pdf":
+        try:
+            import pymupdf as fitz
+        except ImportError:  # noqa: F401
+            import fitz
+        with fitz.open(path) as doc:
+            return "\n".join(page.get_text() for page in doc)
+    if suffix == ".docx":
+        from docx import Document
+
+        doc = Document(str(path))
+        lines = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
+        for table in doc.tables:
+            for row in table.rows:
+                cells = [c.text.strip() for c in row.cells if c.text.strip()]
+                if cells:
+                    lines.append(" | ".join(cells))
+        return "\n".join(lines)
+    data = path.read_bytes()
+    for encoding in ("utf-8", "gbk"):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", errors="ignore")
+
+
+def _load_agent_attachment(attachment_id: str) -> tuple[str, str]:
+    """按 id 读取上传文件文本与文件名；非法 id / 文件不存在返回空。"""
+    if not _ATTACHMENT_ID_RE.match(attachment_id or ""):
+        return "", ""
+    text_path = AGENT_UPLOAD_DIR / f"{attachment_id}.txt"
+    if not text_path.exists():
+        return "", ""
+    name = ""
+    meta_path = AGENT_UPLOAD_DIR / f"{attachment_id}.meta.json"
+    if meta_path.exists():
+        try:
+            name = str(json.loads(meta_path.read_text(encoding="utf-8")).get("name") or "")
+        except (ValueError, OSError):
+            name = ""
+    return name, text_path.read_text(encoding="utf-8", errors="ignore")[:AGENT_ATTACHMENT_MAX_CHARS]
+
+
+@router.post("/agent/upload", response_model=ApiResponse)
+def agent_upload(file: UploadFile, user: User = Depends(get_current_user)):
+    """投标助手附件上传：解析文本后供后续对话引用。"""
+    original = Path(file.filename or "file").name
+    suffix = Path(original).suffix.lower()
+    if suffix not in (".pdf", ".docx", ".txt", ".md"):
+        raise HTTPException(status_code=400, detail="仅支持 .pdf / .docx / .txt / .md 文件")
+    AGENT_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    token = uuid.uuid4().hex
+    saved = AGENT_UPLOAD_DIR / f"{token}{suffix}"
+    saved.write_bytes(file.file.read())
+    try:
+        text = _extract_agent_file_text(saved)
+    except Exception as exc:  # noqa: BLE001 解析失败清理临时文件
+        saved.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=f"文件解析失败：{exc}")
+    if not text.strip():
+        saved.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="未从文件中提取到文本内容")
+    (AGENT_UPLOAD_DIR / f"{token}.txt").write_text(text, encoding="utf-8")
+    (AGENT_UPLOAD_DIR / f"{token}.meta.json").write_text(
+        json.dumps({"name": original}, ensure_ascii=False), encoding="utf-8"
+    )
+    return ApiResponse(
+        data={"id": token, "name": original, "chars": len(text), "preview": text[:200]}
+    )
 
 
 def _agent_router_reply(msg: str, user: User, db: Session) -> ApiResponse:
@@ -3687,7 +3769,8 @@ def _agent_react_reply(message: str, user: User, db: Session):
             "规则：\n"
             "1) 需要项目/判定/文件/信用数据时先调用工具；\n"
             "2) 信息足够或无法再推进时 action=final，并在 answer 中给出结论；\n"
-            "3) 不要臆测工具未返回的数据。\n"
+            "3) 不要臆测工具未返回的数据；\n"
+            "4) 消息中若含【用户上传文件：...】，该段内容视为用户提供的可靠资料，可直接引用作答。\n"
             f"可用工具：\n{_AGENT_TOOLS_DOC}\n\n"
             f"用户问题：{message}\n"
             f"已执行：\n{history}"
@@ -3715,6 +3798,7 @@ def _agent_react_reply(message: str, user: User, db: Session):
     history = "\n".join(observations) or "（暂无）"
     answer = _llm_chat(
         "根据以下工具结果回答用户问题，只依据已返回的事实；信息不足时明确说明。\n"
+        "若用户消息中包含【用户上传文件：...】，该段内容同样视为可靠资料，可直接引用。\n"
         f"用户问题：{message}\n工具结果：\n{history}",
         timeout=60.0,
         scene="agent",
@@ -3727,15 +3811,32 @@ def _agent_react_reply(message: str, user: User, db: Session):
 @router.post("/agent/chat", response_model=ApiResponse)
 def agent_chat(body: AgentChatIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """auto：有 LLM 时走 ReAct，失败回退意图路由；router 强制规则路由。"""
+    attach_name, attach_text = _load_agent_attachment(body.attachment_id)
+    message = body.message
+    if attach_text:
+        message = f"{message}\n\n【用户上传文件：{attach_name or '未命名'}】\n{attach_text}"
     if body.mode == "router" or not settings.LLM_API_KEY:
-        return _agent_router_reply(body.message, user, db)
-    result = _agent_react_reply(body.message, user, db)
+        resp = _agent_router_reply(body.message, user, db)
+        if attach_text:
+            resp.data["attachment"] = {"name": attach_name, "chars": len(attach_text)}
+        return resp
+    result = _agent_react_reply(message, user, db)
     if result is None:
         resp = _agent_router_reply(body.message, user, db)
         resp.data["mode"] = "router"
+        if attach_text:
+            resp.data["attachment"] = {"name": attach_name, "chars": len(attach_text)}
         return resp
     reply, traces, steps = result
-    return ApiResponse(data={"reply": reply, "tools_used": traces, "mode": "react", "steps": steps})
+    return ApiResponse(
+        data={
+            "reply": reply,
+            "tools_used": traces,
+            "mode": "react",
+            "steps": steps,
+            "attachment": {"name": attach_name, "chars": len(attach_text)} if attach_text else None,
+        }
+    )
 
 
 # ---------- 12.1 Agent 运行指标（PRD F18：工具调用成功率/任务完成率，真实调用数据） ----------

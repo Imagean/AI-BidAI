@@ -3,6 +3,7 @@
 对应 PRD F1 商机雷达的数据入口：公告由人工批量导入（不爬虫），AI 匹配在 W2 接入。
 """
 import io
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
@@ -304,12 +305,8 @@ def _match_score_rule(a: Announcement, certs: list, performances: list, profile:
     return min(round(score), 100), "；".join(reasons) or "企业画像为空，无法匹配"
 
 
-def _match_opportunity(a: Announcement, db: Session, profile: dict | None = None) -> dict:
-    """单条公告商机匹配：规则打分确定性兜底，LLM 增强归因。"""
-    from app.models.bidding import CompanyCert, CompanyPerformance
-
-    certs = db.query(CompanyCert).all()
-    performances = db.query(CompanyPerformance).all()
+def _match_opportunity(a: Announcement, certs: list, performances: list, profile: dict | None = None) -> dict:
+    """单条公告商机匹配：规则打分确定性兜底，LLM 增强归因（纯计算，不访问数据库）。"""
     score, reason = _match_score_rule(a, certs, performances, profile)
 
     if settings.LLM_API_KEY:
@@ -351,20 +348,30 @@ def _match_opportunity(a: Announcement, db: Session, profile: dict | None = None
 @router.post("/match", response_model=ApiResponse)
 def run_match(
     announcement_id: int | None = None,
+    force: bool = False,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """AI 商机匹配：对指定公告（缺省为全部未匹配公告）执行画像比对打分，返回降序推荐列表。"""
+    """AI 商机匹配：默认只评估待匹配（pending）公告，force=True 时全量重算。"""
+    from app.models.bidding import CompanyCert, CompanyPerformance
+
     q = db.query(Announcement)
     if announcement_id:
         q = q.filter(Announcement.id == announcement_id)
-    else:
+    elif force:
         q = q.filter(Announcement.match_status != "matched")
+    else:
+        q = q.filter(Announcement.match_status == "pending")
     rows = q.all()
     if not rows:
         return ApiResponse(data={"matched": 0, "items": []})
     profile = get_config_value(db, "opportunity_profile")
-    items = sorted((_match_opportunity(a, db, profile) for a in rows), key=lambda x: -x["match_score"])
+    certs = db.query(CompanyCert).all()
+    performances = db.query(CompanyPerformance).all()
+    # 公告间互不依赖，按并发上限调用 LLM；数据库写入统一回主线程提交
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        items = list(pool.map(lambda a: _match_opportunity(a, certs, performances, profile), rows))
+    items.sort(key=lambda x: -x["match_score"])
     db.commit()
     write_audit(db, user, "run", "announcement", f"商机匹配 {len(rows)} 条，Top1：{items[0]['title']}（{items[0]['match_score']}）")
     return ApiResponse(data={"matched": len(items), "items": items})

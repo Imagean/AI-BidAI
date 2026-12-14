@@ -72,6 +72,11 @@ def main() -> None:
     ap.add_argument("--max-len", type=int, default=MAX_LEN)
     ap.add_argument("--init-adapter", default="", help="从已有 LoRA adapter 继续训练")
     ap.add_argument("--optim", default="adamw_torch", help="优化器：adamw_torch / adamw_8bit / paged_adamw_8bit")
+    ap.add_argument("--max-steps", type=int, default=-1, help=">0 时覆盖 epochs，用于冒烟测试")
+    ap.add_argument(
+        "--no-fp32-cast", action="store_true",
+        help="跳过 prepare_model_for_kbit_training 的 fp16/bf16→fp32 转换（显存紧张时使用）",
+    )
     args = ap.parse_args()
 
     tokenizer = AutoTokenizer.from_pretrained(args.model, trust_remote_code=True)
@@ -90,9 +95,17 @@ def main() -> None:
         torch_dtype=torch.bfloat16,
         trust_remote_code=True,
     )
-    model = prepare_model_for_kbit_training(model)
-    model.gradient_checkpointing_enable()
-    model.enable_input_require_grads()
+    if args.no_fp32_cast:
+        # 8GB 卡 + 桌面占用较高时，fp32 转换会超出显存并触发 WDDM 换页卡死
+        for param in model.parameters():
+            param.requires_grad = False
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        model.enable_input_require_grads()
+        model.config.use_cache = False
+    else:
+        model = prepare_model_for_kbit_training(model)
+        model.gradient_checkpointing_enable()
+        model.enable_input_require_grads()
 
     lora = LoraConfig(
         r=16, lora_alpha=32, lora_dropout=0.05, target_modules=LORA_TARGETS,
@@ -114,6 +127,7 @@ def main() -> None:
     targs = TrainingArguments(
         output_dir=args.output,
         num_train_epochs=args.epochs,
+        max_steps=args.max_steps,
         per_device_train_batch_size=1,
         gradient_accumulation_steps=16,
         per_device_eval_batch_size=1,

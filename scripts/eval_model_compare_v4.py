@@ -120,8 +120,12 @@ def main() -> int:
     ap.add_argument("--eval-file", default=str(ROOT / "data" / "eval" / "v4_judge_eval.jsonl"))
     ap.add_argument("--adapter", default="qwen25-7b-bidstyle-lora-v3")
     ap.add_argument("--skip-base", action="store_true")
+    ap.add_argument("--skip-ft", action="store_true", help="只评基座（用于补跑失败/缺失的基座结果）")
     ap.add_argument("--limit", type=int, default=0)
     args = ap.parse_args()
+    if args.skip_base and args.skip_ft:
+        print("--skip-base 与 --skip-ft 不能同时使用")
+        return 2
 
     items = [json.loads(l) for l in open(args.eval_file, encoding="utf-8") if l.strip()]
     if args.limit:
@@ -141,11 +145,14 @@ def main() -> int:
         base_preds = None
 
     ft_preds = []
-    for i, it in enumerate(items, 1):
-        p = ask_local(it, args.adapter)
-        ft_preds.append(p)
-        print(f"  [ft {i}/{len(items)}] {it['content'][:26]} → {p}（gold={it['expected']}）")
-    results.append(evaluate(items, ft_preds, f"ft({args.adapter})"))
+    if not args.skip_ft:
+        for i, it in enumerate(items, 1):
+            p = ask_local(it, args.adapter)
+            ft_preds.append(p)
+            print(f"  [ft {i}/{len(items)}] {it['content'][:26]} → {p}（gold={it['expected']}）")
+        results.append(evaluate(items, ft_preds, f"ft({args.adapter})"))
+    else:
+        ft_preds = None
 
     for res in results:
         print(f"\n[{res['tag']}] 严格 {res['agreement']}（{res['correct']}/{res['total']}）"
@@ -159,7 +166,8 @@ def main() -> int:
         pairs = []
         if base_preds is not None:
             pairs.append((results[0], base_preds))
-        pairs.append((results[-1], ft_preds))
+        if ft_preds is not None:
+            pairs.append((results[-1], ft_preds))
         with httpx.Client(timeout=60) as c:
             for res, preds in pairs:
                 records = [{"expected_verdict": it["expected"], "actual_verdict": p or "invalid"}

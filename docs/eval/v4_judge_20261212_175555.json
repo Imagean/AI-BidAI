@@ -1,0 +1,67 @@
+{
+  "eval_file": "data/eval/cv_fold1.jsonl",
+  "adapter": "qwen25-7b-bidstyle-lora-v6-fold1",
+  "results": [
+    {
+      "tag": "base(gateway)",
+      "total": 72,
+      "correct": 59,
+      "agreement": 0.8194,
+      "parsed_total": 72,
+      "parsed_correct": 59,
+      "parsed_agreement": 0.8194,
+      "invalid": 0,
+      "per_category": {
+        "finance": {
+          "total": 12,
+          "correct": 10,
+          "agreement": 0.8333
+        },
+        "formal": {
+          "total": 12,
+          "correct": 9,
+          "agreement": 0.75
+        },
+        "performance": {
+          "total": 12,
+          "correct": 9,
+          "agreement": 0.75
+        },
+        "qualification": {
+          "total": 12,
+          "correct": 8,
+          "agreement": 0.6667
+        },
+        "score": {
+          "total": 12,
+          "correct": 12,
+          "agreement": 1.0
+        },
+        "tech": {
+          "total": 12,
+          "correct": 11,
+          "agreement": 0.9167
+        }
+      },
+      "confusion": {
+        "fail": {
+          "partial": 3,
+          "fail": 13,
+          "pass": 2
+        },
+        "insufficient": {
+          "insufficient": 13,
+          "fail": 5
+        },
+        "partial": {
+          "pass": 2,
+          "partial": 16
+        },
+        "pass": {
+          "pass": 17,
+          "partial": 1
+        }
+      }
+    }
+  ]
+}

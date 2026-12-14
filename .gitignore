@@ -28,6 +28,7 @@ data/eval/annotation_*.csv
 
 # 训练产物与临时导出（体积大，不入库）
 training/output/
+training/data/cv/
 training/*.zip
 data-platform/storage/
 /v4_judge_*.json

@@ -1,0 +1,129 @@
+{
+  "eval_file": "data/eval/cv_test.jsonl",
+  "adapter": "qwen25-7b-bidstyle-lora-v6",
+  "results": [
+    {
+      "tag": "base(gateway)",
+      "total": 120,
+      "correct": 93,
+      "agreement": 0.775,
+      "parsed_total": 120,
+      "parsed_correct": 93,
+      "parsed_agreement": 0.775,
+      "invalid": 0,
+      "per_category": {
+        "finance": {
+          "total": 20,
+          "correct": 12,
+          "agreement": 0.6
+        },
+        "formal": {
+          "total": 20,
+          "correct": 18,
+          "agreement": 0.9
+        },
+        "performance": {
+          "total": 20,
+          "correct": 12,
+          "agreement": 0.6
+        },
+        "qualification": {
+          "total": 20,
+          "correct": 16,
+          "agreement": 0.8
+        },
+        "score": {
+          "total": 20,
+          "correct": 18,
+          "agreement": 0.9
+        },
+        "tech": {
+          "total": 20,
+          "correct": 17,
+          "agreement": 0.85
+        }
+      },
+      "confusion": {
+        "fail": {
+          "partial": 7,
+          "fail": 20,
+          "pass": 3
+        },
+        "insufficient": {
+          "fail": 10,
+          "pass": 1,
+          "insufficient": 19
+        },
+        "partial": {
+          "partial": 25,
+          "fail": 1,
+          "pass": 4
+        },
+        "pass": {
+          "pass": 29,
+          "insufficient": 1
+        }
+      }
+    },
+    {
+      "tag": "ft(qwen25-7b-bidstyle-lora-v6)",
+      "total": 120,
+      "correct": 111,
+      "agreement": 0.925,
+      "parsed_total": 120,
+      "parsed_correct": 111,
+      "parsed_agreement": 0.925,
+      "invalid": 0,
+      "per_category": {
+        "finance": {
+          "total": 20,
+          "correct": 18,
+          "agreement": 0.9
+        },
+        "formal": {
+          "total": 20,
+          "correct": 18,
+          "agreement": 0.9
+        },
+        "performance": {
+          "total": 20,
+          "correct": 16,
+          "agreement": 0.8
+        },
+        "qualification": {
+          "total": 20,
+          "correct": 19,
+          "agreement": 0.95
+        },
+        "score": {
+          "total": 20,
+          "correct": 20,
+          "agreement": 1.0
+        },
+        "tech": {
+          "total": 20,
+          "correct": 20,
+          "agreement": 1.0
+        }
+      },
+      "confusion": {
+        "fail": {
+          "fail": 25,
+          "partial": 2,
+          "pass": 3
+        },
+        "insufficient": {
+          "insufficient": 30
+        },
+        "partial": {
+          "partial": 26,
+          "fail": 1,
+          "pass": 3
+        },
+        "pass": {
+          "pass": 30
+        }
+      }
+    }
+  ]
+}

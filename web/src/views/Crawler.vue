@@ -39,7 +39,14 @@
     </el-card>
 
     <el-card v-if="result" style="margin-top: 16px">
-      <template #header>抓取结果</template>
+      <template #header>
+        <div style="display: flex; align-items: center; justify-content: space-between">
+          <span>抓取结果（已写入「商机公告」列表）</span>
+          <el-button type="primary" size="small" @click="$router.push('/announcements')">
+            前往商机公告查看 →
+          </el-button>
+        </div>
+      </template>
       <el-descriptions :column="4" border size="small">
         <el-descriptions-item label="数据源">{{ result.source_name }}</el-descriptions-item>
         <el-descriptions-item label="抓到">{{ result.found }} 条</el-descriptions-item>
@@ -48,11 +55,31 @@
         </el-descriptions-item>
         <el-descriptions-item label="重复跳过">{{ result.duplicates }} 条</el-descriptions-item>
       </el-descriptions>
-      <el-empty v-if="!result.errors.length" description="无错误" :image-size="40" style="padding: 8px" />
+      <el-alert
+        :title="`抓取结果会按标题去重后写入公告库，可在「商机公告」页面查看；本次新入库 ${result.imported} 条、重复 ${result.duplicates} 条`"
+        type="info"
+        :closable="false"
+        style="margin-top: 12px"
+      />
+      <el-table v-if="result.items?.length" :data="result.items" size="small" border style="margin-top: 12px">
+        <el-table-column prop="title" label="公告标题" min-width="320" show-overflow-tooltip />
+        <el-table-column prop="region" label="地区" width="100" />
+        <el-table-column prop="budget" label="预算" width="120" />
+        <el-table-column label="入库状态" width="110">
+          <template #default="{ row }">
+            <el-tag v-if="row.status === 'imported'" type="success" size="small">新入库</el-tag>
+            <el-tag v-else-if="row.status === 'duplicate'" type="info" size="small">已存在</el-tag>
+            <el-tag v-else type="warning" size="small">已跳过</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="90">
+          <template #default="{ row }">
+            <el-link v-if="row.source_url" :href="row.source_url" target="_blank" type="primary">原文</el-link>
+            <span v-else>-</span>
+          </template>
+        </el-table-column>
+      </el-table>
       <el-alert v-for="(e, i) in result.errors" :key="i" :title="e" type="error" :closable="false" style="margin-top: 8px" />
-      <div style="margin-top: 8px">
-        <el-button size="small" @click="$router.push('/announcements')">前往公告列表查看 →</el-button>
-      </div>
     </el-card>
   </div>
 </template>
@@ -100,7 +127,9 @@ async function run() {
     const body = await resp.json()
     if (body.code !== 0) return ElMessage.error(body.message || '抓取失败')
     result.value = body.data
-    ElMessage.success(`抓取完成：新入库 ${body.data.imported} 条`)
+    ElMessage.success(
+      `抓取完成：抓到 ${body.data.found} 条，新入库 ${body.data.imported} 条，重复 ${body.data.duplicates} 条，已写入商机公告`
+    )
   } catch (e) {
     ElMessage.error('数据中台服务不可达，请确认 8002 端口已启动')
   } finally {

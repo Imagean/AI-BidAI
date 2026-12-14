@@ -90,6 +90,7 @@ def run_crawl(
     skipped = 0
     detail_fetched, files_downloaded = 0, 0
     errors, file_errors = [], []
+    crawled_items: list[dict] = []
     max_files_per_item = max(0, min(int(max_files_per_item), 5))
     exclude = [k for k in (exclude_keywords or []) if k]
 
@@ -105,11 +106,24 @@ def run_crawl(
             for item in items:
                 if exclude and any(k in item.title for k in exclude):
                     skipped += 1
+                    crawled_items.append(
+                        {"title": item.title, "status": "skipped", "region": item.region, "budget": item.budget, "source_url": item.source_url}
+                    )
                     continue
                 try:
                     exists = db.query(AnnouncementRow).filter(AnnouncementRow.title == item.title).first()
                     if exists:
                         duplicates += 1
+                        crawled_items.append(
+                            {
+                                "id": exists.id,
+                                "title": item.title,
+                                "status": "duplicate",
+                                "region": item.region,
+                                "budget": item.budget,
+                                "source_url": item.source_url,
+                            }
+                        )
                         continue
                     row = AnnouncementRow(
                         title=item.title,
@@ -124,6 +138,16 @@ def run_crawl(
                     db.add(row)
                     db.commit()  # 先落库拿到 id，保证详情抓取失败也不丢公告
                     imported += 1
+                    crawled_items.append(
+                        {
+                            "id": row.id,
+                            "title": item.title,
+                            "status": "imported",
+                            "region": item.region,
+                            "budget": item.budget,
+                            "source_url": item.source_url,
+                        }
+                    )
                 except Exception as exc:
                     db.rollback()
                     errors.append(f"入库失败「{item.title[:30]}」: {exc}")
@@ -192,6 +216,7 @@ def run_crawl(
         "skipped": skipped,
         "detail_fetched": detail_fetched,
         "files_downloaded": files_downloaded,
+        "items": crawled_items[:100],
         "errors": errors[:20],
         "file_errors": file_errors[:20],
     }

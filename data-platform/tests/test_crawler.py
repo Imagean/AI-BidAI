@@ -156,11 +156,14 @@ def test_run_crawl_import_and_dedupe(monkeypatch):
     result = service.run_crawl("ccgp", "测试关键词", pages=1, rate_limit_seconds=0.5)
     assert result["found"] == 2
     assert result["imported"] == 2
+    assert [item["status"] for item in result["items"]] == ["imported", "imported"]
+    assert all(item["id"] for item in result["items"])
 
-    # 第二次运行：全部按标题去重
+    # 第二次运行：全部按标题去重，明细中标记为已存在
     result = service.run_crawl("ccgp", "测试关键词", pages=1, rate_limit_seconds=0.5)
     assert result["imported"] == 0
     assert result["duplicates"] == 2
+    assert [item["status"] for item in result["items"]] == ["duplicate", "duplicate"]
 
 
 def test_run_crawl_page_error_tolerant(monkeypatch):

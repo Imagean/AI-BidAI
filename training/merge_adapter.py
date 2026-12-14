@@ -19,8 +19,8 @@ BASE = "Qwen/Qwen2.5-7B-Instruct"
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--base", default=BASE)
-    ap.add_argument("--adapter", default=str(ROOT / "output" / "qwen25-7b-bidstyle-lora"))
-    ap.add_argument("--out", default=str(ROOT / "output" / "qwen25-7b-bidstyle-merged"))
+    ap.add_argument("--adapter", default=str(ROOT / "output" / "qwen25-7b-bidstyle-lora-v6"))
+    ap.add_argument("--out", default=str(ROOT / "output" / "qwen25-7b-bidstyle-v6-merged"))
     ap.add_argument("--dtype", default="float16", choices=["float16", "bfloat16"])
     args = ap.parse_args()
 

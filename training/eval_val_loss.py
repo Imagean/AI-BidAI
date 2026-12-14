@@ -2,7 +2,7 @@
 
 用法：
     python training/eval_val_loss.py
-    python training/eval_val_loss.py --adapter qwen25-7b-bidstyle-lora-v2
+    python training/eval_val_loss.py --adapter qwen25-7b-bidstyle-lora-v6
 """
 import argparse
 import json

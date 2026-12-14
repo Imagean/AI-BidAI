@@ -305,6 +305,7 @@ def build_check_graph(db, user_id: int):
                     company_evidence=r["company_evidence"],
                     law_citation=r.get("law_citation", ""),
                     citation_ok=verify.get("tender") == "ok" and verify.get("company") in ("ok", "n/a"),
+                    human_confirmed=r.get("judge_path") == "human",
                 )
             )
             summary["total"] += 1

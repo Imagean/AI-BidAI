@@ -561,7 +561,11 @@ def test_check_graph_interrupt_resume(pipeline, auth_headers, client, monkeypatc
     human = next(i for i in report["items"] if i["requirement_id"] == target["requirement_id"])
     assert human["judge_path"] == "human"
     assert human["verdict"] == "pass"
+    assert human["human_confirmed"] is True
     assert "人工" in human["reason"]
+
+    progress = client.get(f"/api/projects/{pipeline['pid']}/check/progress", headers=auth_headers).json()["data"]
+    assert progress["status"] == "done"
 
 
 def test_check_signoff_flow(pipeline, client, auth_headers):

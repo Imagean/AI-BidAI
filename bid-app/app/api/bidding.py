@@ -1285,6 +1285,9 @@ def resume_check(
             return ApiResponse(data={"interrupted": True, "stage": "confirm", "pending_items": payload["pending_items"]})
         return ApiResponse(data={"interrupted": True, "stage": "signoff", **payload})
     if result.get("summary"):
+        from app.graph import progress as progress_state
+
+        progress_state.finish(project_id, result["summary"])
         _notify_check_done(db, project_id, user.id, result["summary"])
     return ApiResponse(
         data={

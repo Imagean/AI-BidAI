@@ -10,7 +10,7 @@
     />
 
     <el-tabs v-model="active" type="border-card">
-      <el-tab-pane v-for="item in configList" :key="item.key" :label="item.title">
+      <el-tab-pane v-for="item in configList" :key="item.key" :name="item.key" :label="item.title">
         <div class="pane-head">
           <span class="desc">{{ item.description }}</span>
           <div class="actions">

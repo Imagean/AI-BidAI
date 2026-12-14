@@ -94,10 +94,12 @@ def main() -> int:
     # 2) gold ↔ 预测对齐（gold 内容 ⊆ 预测内容 视为命中）
     aligned: list[dict] = []
     matched_flags: list[bool] = []
+    matched_pred_contents: set[str] = set()
     for i, g in enumerate(GOLD, 1):
         hit = next((p for p in preds if g["content"] in p["content"] or p["content"] in g["content"]), None)
         matched_flags.append(hit is not None)
         if hit:
+            matched_pred_contents.add(hit["content"])
             aligned.append({
                 "item_no": i,
                 "content": g["content"],
@@ -108,6 +110,23 @@ def main() -> int:
     for g, ok in zip(GOLD, matched_flags):
         if not ok:
             print("   MISS:", g["content"][:40])
+
+    # 未命中 gold 的预测也要送评，否则 precision 结构性恒为 1
+    predicted_payload = list(aligned)
+    next_no = len(GOLD) + 1
+    for p in preds:
+        if p["content"] in matched_pred_contents:
+            continue
+        predicted_payload.append(
+            {
+                "item_no": next_no,
+                "content": p["content"],
+                "clause_nature": p.get("clause_nature", ""),
+                "category": p.get("category", ""),
+            }
+        )
+        next_no += 1
+    print(f"[align] 预测总数 {len(predicted_payload)}（其中 {len(predicted_payload) - len(aligned)} 条未命中 gold）")
 
     # 3) 注册企业资料（构造可判定 gold 判定值的资料面）
     for cert in ("营业执照", "建筑业企业资质证书（一级）"):
@@ -135,7 +154,7 @@ def main() -> int:
         {"item_no": i, "content": g["content"], "clause_nature": g["nature"], "category": g["category"]}
         for i, g in enumerate(GOLD, 1)
     ]}).json()["data"]
-    ex = c.post(f"{EVAL}/eval/extract/run", json={"dataset_id": ds["id"], "predicted": aligned}).json()["data"]["metrics"]
+    ex = c.post(f"{EVAL}/eval/extract/run", json={"dataset_id": ds["id"], "predicted": predicted_payload}).json()["data"]["metrics"]
     jd = c.post(f"{EVAL}/eval/judge/run", json={"records": judge_records}).json()["data"]["metrics"]
 
     print("\n========== 评测报告 ==========")

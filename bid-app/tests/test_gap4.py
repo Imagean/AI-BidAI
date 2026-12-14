@@ -142,3 +142,6 @@ def test_opportunity_status_flow_and_calendar(client, auth_headers):
     events = client.get("/api/calendar", headers=auth_headers, params={"upcoming_days": 365}).json()["data"]
     types = {e["event_type"] for e in events if e["project_id"] == pid}
     assert {"clarify", "submit", "open"} <= types
+    # 时间统一存 UTC 并带时区序列化
+    submit = next(e for e in events if e["project_id"] == pid and e["event_type"] == "submit")
+    assert submit["event_time"].endswith("+00:00")

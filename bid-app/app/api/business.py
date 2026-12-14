@@ -1,5 +1,5 @@
 """招标项目/公告/商机/日历 CRUD（W1 核心业务骨架）。"""
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.api.auth import write_audit
 from app.core.deps import get_current_user
+from app.core.timeutil import ensure_utc, iso_utc, local_to_utc, utc_now
 from app.db.session import get_db
 from app.models.tender import Announcement, BidCalendar, Opportunity, TenderFile, TenderProject
 from app.models.user import User
@@ -96,7 +97,7 @@ def create_project(
                 project_id=project.id,
                 event_type="submit",
                 event_name=f"{body.name} 递交截止",
-                event_time=datetime.combine(body.submit_deadline, datetime.max.time()),
+                event_time=local_to_utc(body.submit_deadline, time.max),
             )
         )
         db.commit()
@@ -268,9 +269,7 @@ def list_calendar(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    from datetime import datetime, timedelta
-
-    now = datetime.now()
+    now = utc_now()
     events = (
         db.query(BidCalendar)
         .filter(BidCalendar.event_time >= now, BidCalendar.event_time <= now + timedelta(days=upcoming_days))
@@ -284,7 +283,7 @@ def list_calendar(
                 "project_id": e.project_id,
                 "event_type": e.event_type,
                 "event_name": e.event_name,
-                "event_time": e.event_time.isoformat() if e.event_time else None,
+                "event_time": iso_utc(e.event_time),
             }
             for e in events
         ]
@@ -311,7 +310,7 @@ def create_calendar_event(
         project_id=body.project_id,
         event_type=body.event_type,
         event_name=body.event_name,
-        event_time=body.event_time,
+        event_time=ensure_utc(body.event_time),
     )
     db.add(event)
     db.commit()

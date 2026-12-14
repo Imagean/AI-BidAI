@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session
 
 from app.api.auth import write_audit
 from app.core.config import get_settings
-from app.core.deps import get_current_user
+from app.core.deps import get_current_user, require_admin
 from app.core.platform_config import DEFAULT_CONFIGS, get_config_value, list_configs
 from app.db.session import get_db
 from app.models.bidding import (
@@ -473,12 +473,21 @@ def extract_requirements(file_id: int, user: User = Depends(get_current_user), d
     project_id = tender_file.project_id
     chunks = db.query(TenderChunk).filter(TenderChunk.file_id == file_id).order_by(TenderChunk.id).all()
 
-    # 重新抽取：清掉该项目旧要求及依赖其的检查结果
+    # 重新抽取：只清掉该文件的旧要求（保留其他文件），并失效依赖旧要求的检查结果
     db.query(CheckResult).filter(CheckResult.project_id == project_id).delete()
-    db.query(RequirementItem).filter(RequirementItem.project_id == project_id).delete()
+    db.query(RequirementItem).filter(
+        RequirementItem.project_id == project_id, RequirementItem.file_id == file_id
+    ).delete()
 
     seen_quotes: set[str] = set()
+    # 编号在项目内延续，避免多文件条目的 R 编号重复
     seq = 0
+    for (existing_no,) in db.query(RequirementItem.item_no).filter(
+        RequirementItem.project_id == project_id
+    ).all():
+        digits = re.sub(r"\D", "", existing_no or "")
+        if digits:
+            seq = max(seq, int(digits))
     items: list[RequirementItem] = []
     mode = "rules"
     direct_re, inferred_re = _star_patterns(get_config_value(db, "star_rules"))
@@ -609,9 +618,13 @@ CERT_LEVELS = ("特级", "一级", "二级", "三级", "甲级", "乙级")
 
 
 def _match_cert(req_content: str, certs: list[CompanyCert]) -> CompanyCert | None:
-    """资质要求与企业证书做包含匹配：优先等级词命中，其次泛“资质/证书”命中。"""
+    """资质要求与企业证书做包含匹配：优先等级词命中，其次泛“资质/证书”命中；过期证书不参与匹配。"""
     levels = [lv for lv in CERT_LEVELS if lv in req_content]
+    today = date.today()
     for cert in certs:
+        valid_until = _attr(cert, "valid_until")
+        if valid_until and valid_until < today:
+            continue
         name = _attr(cert, "cert_name") or ""
         if levels and any(lv in name for lv in levels):
             return cert
@@ -3477,7 +3490,7 @@ def get_config(key: str, user: User = Depends(get_current_user), db: Session = D
 def put_config(
     key: str,
     body: ConfigIn,
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
     spec = DEFAULT_CONFIGS.get(key)
@@ -3496,7 +3509,7 @@ def put_config(
 
 
 @router.delete("/config/{key}", response_model=ApiResponse)
-def reset_config(key: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def reset_config(key: str, user: User = Depends(require_admin), db: Session = Depends(get_db)):
     """恢复默认：删除自定义配置，回退内置默认值。"""
     db.query(SystemConfig).filter(SystemConfig.key == key).delete()
     db.commit()

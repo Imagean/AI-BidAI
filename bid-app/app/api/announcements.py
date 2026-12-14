@@ -3,7 +3,7 @@
 对应 PRD F1 商机雷达的数据入口：公告由人工批量导入（不爬虫），AI 匹配在 W2 接入。
 """
 import io
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile
@@ -16,6 +16,7 @@ from app.api.auth import write_audit
 from app.core.config import get_settings
 from app.core.deps import get_current_user
 from app.core.platform_config import get_config_value
+from app.core.timeutil import local_to_utc
 from app.db.session import get_db
 from app.models.tender import Announcement, BidCalendar, Opportunity, TenderProject
 from app.models.user import User
@@ -220,12 +221,10 @@ def convert_to_project(
     db.add(project)
     db.flush()
     if a.deadline:
-        from datetime import datetime, time, timedelta
-
         events = [
-            ("clarify", f"{a.title} 答疑截止", datetime.combine(a.deadline - timedelta(days=7), time(17, 0))),
-            ("submit", f"{a.title} 递交截止", datetime.combine(a.deadline, time(23, 59))),
-            ("open", f"{a.title} 开标", datetime.combine(a.deadline + timedelta(days=1), time(9, 30))),
+            ("clarify", f"{a.title} 答疑截止", local_to_utc(a.deadline - timedelta(days=7), time(17, 0))),
+            ("submit", f"{a.title} 递交截止", local_to_utc(a.deadline, time(23, 59))),
+            ("open", f"{a.title} 开标", local_to_utc(a.deadline + timedelta(days=1), time(9, 30))),
         ]
         for event_type, event_name, event_time in events:
             db.add(BidCalendar(project_id=project.id, event_type=event_type, event_name=event_name, event_time=event_time))

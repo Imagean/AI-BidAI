@@ -403,6 +403,29 @@ def test_config_get_put(client, auth_headers):
     assert resp.json()["data"]["value"] is None
 
 
+def test_match_cert_skips_expired():
+    """F5：过期证书不参与资质匹配。"""
+    from datetime import date, timedelta
+
+    from app.api.bidding import _match_cert
+    from app.models.bidding import CompanyCert
+
+    req = "投标人须具备建筑业企业资质一级"
+    expired = CompanyCert(
+        cert_name="建筑业企业资质证书（一级）",
+        cert_level="一级",
+        valid_until=date.today() - timedelta(days=1),
+    )
+    assert _match_cert(req, [expired]) is None
+
+    valid = CompanyCert(
+        cert_name="建筑业企业资质证书（一级）",
+        cert_level="一级",
+        valid_until=date.today() + timedelta(days=30),
+    )
+    assert _match_cert(req, [valid]) is valid
+
+
 def test_bidding_requires_auth(client):
     assert client.get("/api/company/certs").status_code == 401
     assert client.get("/api/laws").status_code == 401

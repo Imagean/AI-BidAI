@@ -31,7 +31,7 @@ const routes = [
       { path: 'admin/routes', component: () => import('../views/admin/ModelRoutes.vue'), meta: { title: '模型路由', admin: true } },
       { path: 'admin/eval', component: () => import('../views/admin/EvalCenter.vue'), meta: { title: '评测中台', admin: true } },
       { path: 'admin/realeval', component: () => import('../views/admin/RealEval.vue'), meta: { title: '真实评测标注', admin: true } },
-      { path: 'admin/datastats', component: () => import('../views/admin/DataStats.vue'), meta: { title: '数据看板' } },
+      { path: 'admin/datastats', component: () => import('../views/admin/DataStats.vue'), meta: { title: '数据看板', admin: true } },
     ],
   },
 ]

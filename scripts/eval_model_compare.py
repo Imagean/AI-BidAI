@@ -2,13 +2,14 @@
 
 对同一判定评测样本，分别调用：
   - 基座：model-gateway（DeepSeek API）
-  - 微调：本地 Ollama 挂载的合并模型（如 bidstyle-lora，见 training/README.md 导出章节）
+  - 微调：本地 4bit 基座 + LoRA adapter（transformers + peft）
 将两者的一致率提交 eval-platform 形成对比 run。
 
 用法：
-    python scripts/eval_model_compare.py            # 需本地 Ollama 已加载微调模型
+    python scripts/eval_model_compare.py --adapter qwen25-7b-bidstyle-lora-v6
     python scripts/eval_model_compare.py --skip-ft  # 只跑基座
 """
+import argparse
 import json
 import sys
 
@@ -17,7 +18,7 @@ import httpx
 GATEWAY = "http://127.0.0.1:8004"
 EVAL = "http://127.0.0.1:8003"
 OLLAMA = "http://127.0.0.1:11434/v1"
-FT_MODEL = "bidstyle-lora"
+FT_MODEL = "qwen25-7b-bidstyle-lora-v6"
 
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).parent.parent / "bid-app" / "scripts"))
 from build_evalset import GOLD  # noqa: E402
@@ -37,11 +38,10 @@ SYSTEM = (
 _FT_MODEL = None  # 本地微调模型懒加载缓存
 
 
-def ask_local(req: str) -> str | None:
+def ask_local(req: str, adapter_name: str) -> str | None:
     """本地 transformers 推理：4bit基座 + LoRA adapter（无需 Ollama/GGUF）。"""
     global _FT_MODEL
     import pathlib
-    import sys
 
     import torch
     from peft import PeftModel
@@ -49,7 +49,6 @@ def ask_local(req: str) -> str | None:
 
     if _FT_MODEL is None:
         base = "Qwen/Qwen2.5-7B-Instruct"
-        adapter_name = next((a for a in sys.argv if a.startswith("--adapter=")), "--adapter=qwen25-7b-bidstyle-lora").split("=", 1)[1]
         adapter = pathlib.Path(__file__).parent.parent / "training" / "output" / adapter_name
         tok = AutoTokenizer.from_pretrained(base, trust_remote_code=True)
         bnb = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=torch.bfloat16)
@@ -87,7 +86,7 @@ def ask(target: tuple[str, str], req: str) -> str | None:
     ]
     try:
         if target[0] == "local":
-            return ask_local(req)
+            return ask_local(req, model)
         if "/v1" not in base_url:  # model-gateway 私有协议；带 /v1 走 OpenAI 兼容（Ollama/vLLM）
             r = httpx.post(f"{base_url}/llm/chat", json={"messages": messages, "temperature": 0}, timeout=120)
             r.raise_for_status()
@@ -120,10 +119,14 @@ def run_tag(target: tuple[str, str], tag: str) -> list[dict]:
 
 
 def main() -> int:
-    skip_ft = "--skip-ft" in sys.argv
+    ap = argparse.ArgumentParser(description="基座 vs 微调模型对比评测")
+    ap.add_argument("--skip-ft", action="store_true", help="只跑基座")
+    ap.add_argument("--adapter", default=FT_MODEL, help="本地 LoRA adapter 目录名")
+    args = ap.parse_args()
+
     all_records: dict[str, list[dict]] = {"base(gateway-deepseek)": run_tag((GATEWAY, "deepseek-chat"), "基座")}
-    if not skip_ft:
-        all_records["finetuned(local-4bit)"] = run_tag(("local", FT_MODEL), "微调")
+    if not args.skip_ft:
+        all_records["finetuned(local-4bit)"] = run_tag(("local", args.adapter), "微调")
 
     with httpx.Client(timeout=60) as c:
         for tag, records in all_records.items():

@@ -266,6 +266,21 @@ def _write_quality(file_path: str, quality: dict) -> None:
         pass
 
 
+def _unwrap_imported_text(raw: str) -> tuple[int, str]:
+    """兼容历史导入脚本把 {'page': N, 'text': '...'} 字典写成段落的 DOCX。"""
+    text = raw.strip()
+    if text.startswith("{") and "page" in text[:24] and "text" in text[:60]:
+        try:
+            import ast
+
+            obj = ast.literal_eval(text)
+            if isinstance(obj, dict) and isinstance(obj.get("text"), str):
+                return int(obj.get("page") or 0), obj["text"]
+        except (ValueError, SyntaxError, TypeError):
+            pass
+    return 0, raw
+
+
 @router.post("/files/{file_id}/parse", response_model=ApiResponse)
 def parse_tender_file(file_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     tender_file = db.get(TenderFile, file_id)
@@ -298,10 +313,15 @@ def parse_tender_file(file_id: int, user: User = Depends(get_current_user), db: 
             doc = Document(tender_file.file_path)
             para_count = 0
             for p in doc.paragraphs:
-                line = p.text.strip()
-                if line:
-                    add_line(line, 0)  # Word 无固定页码，统一记 0
-                    para_count += 1
+                raw = p.text.strip()
+                if not raw:
+                    continue
+                page_no, text = _unwrap_imported_text(raw)
+                for line in text.splitlines():
+                    line = line.strip()
+                    if line:
+                        add_line(line, page_no)
+                        para_count += 1
             table_count = 0
             for table in doc.tables:
                 table_count += 1
@@ -1344,6 +1364,32 @@ def _pick_law(db: Session, category: str, content: str) -> str:
     return _select_law_text(laws, category, content)
 
 
+@router.get("/projects/{project_id}/check/pending", response_model=ApiResponse)
+def check_pending(project_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """读取 interrupt 中待人工裁决的条目（用于关闭弹窗或刷新页面后继续处理）。"""
+    _get_project(db, project_id)
+    try:
+        from app.graph.check_pipeline import build_check_graph, get_thread
+
+        graph = build_check_graph(db, user.id)
+        snapshot = graph.get_state({"configurable": {"thread_id": get_thread(project_id)}})
+        if "confirm" not in (snapshot.next or ()):
+            return ApiResponse(data={"active": False, "pending_items": []})
+        pending = [
+            {
+                "requirement_id": r.get("requirement_id"),
+                "item_no": r.get("item_no", ""),
+                "tender_quote": r.get("tender_quote", ""),
+                "reason": r.get("reason", ""),
+            }
+            for r in (snapshot.values.get("judged") or [])
+            if r.get("verdict") == "insufficient"
+        ]
+        return ApiResponse(data={"active": bool(pending), "pending_items": pending})
+    except Exception:  # noqa: BLE001 无中断/进程重启后状态失效
+        return ApiResponse(data={"active": False, "pending_items": []})
+
+
 @router.get("/projects/{project_id}/check/progress", response_model=ApiResponse)
 def check_progress(project_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """自查流水线实时进度（前端轮询）。"""
@@ -1359,6 +1405,10 @@ def check_report(project_id: int, user: User = Depends(get_current_user), db: Se
     results = db.query(CheckResult).filter(CheckResult.project_id == project_id).order_by(CheckResult.id).all()
     summary = {"total": 0, "pass": 0, "partial": 0, "fail": 0, "insufficient": 0}
     items = []
+    file_names = {
+        f.id: f.file_name
+        for f in db.query(TenderFile).filter(TenderFile.project_id == project_id).all()
+    }
     for r in results:
         summary["total"] += 1
         summary[r.verdict] = summary.get(r.verdict, 0) + 1
@@ -1376,6 +1426,7 @@ def check_report(project_id: int, user: User = Depends(get_current_user), db: Se
                 "company_evidence": r.company_evidence,
                 "human_confirmed": r.human_confirmed,
                 "file_id": req.file_id if req else None,
+                "file_name": file_names.get(req.file_id) if req else "",
                 "source_page": req.source_page if req else None,
             }
         )

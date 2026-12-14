@@ -8,6 +8,12 @@
         <el-button type="primary" :disabled="!pid" :loading="running" @click="runCheck">运行自查</el-button>
         <el-button type="success" plain :disabled="!pid" :loading="asyncLoading" @click="runAsyncCheck">后台执行</el-button>
         <el-button :disabled="!pid" @click="loadReport">刷新报告</el-button>
+        <el-button
+          v-if="pending.length || progress?.status === 'waiting_human'"
+          type="warning"
+          :loading="pendingLoading"
+          @click="openPending"
+        >继续人工裁决{{ pending.length ? `（${pending.length}）` : '' }}</el-button>
       </div>
     </el-card>
 
@@ -147,8 +153,7 @@
       <el-alert type="info" :closable="false" style="margin-bottom: 12px"
         title="以下条款 LLM/规则无法给出确定判定，请人工核实企业材料后裁决。" show-icon />
       <el-table :data="pending" size="small" max-height="360">
-        <el-table-column prop="item_no" label="编号" width="70" />
-        <el-table-column label="条款要求" min-width="220">
+        <el-table-column prop="item_no" label="编号" width="70" />        <el-table-column label="条款要求" min-width="220">
           <template #default="{ row }">
             <el-tooltip :content="row.tender_quote || row.reason" placement="top"><span class="quote">{{ row.tender_quote || row.reason }}</span></el-tooltip>
           </template>
@@ -170,9 +175,13 @@
         </el-table-column>
       </el-table>
       <template #footer>
+        <span v-if="undecidedCount" class="hint">还有 {{ undecidedCount }} 条未裁决，未裁决项将保持「证据不足」</span>
         <el-button @click="dialogVisible = false">稍后处理（保留中断状态）</el-button>
-        <el-button type="primary" :loading="resuming" :disabled="!allDecided" @click="submitResume">提交裁决并恢复流水线</el-button>
+        <el-button type="primary" :loading="resuming" @click="submitResume">提交裁决并恢复流水线</el-button>
       </template>
+    </el-dialog>
+    <el-dialog v-model="textVisible" :title="textTitle" width="760px">
+      <el-input v-model="textContent" type="textarea" :rows="18" readonly />
     </el-dialog>
     <el-dialog v-model="pdfVisible" :title="`招标文件原文 · 第 ${pdfPage} 页`" width="900px" @closed="resetPdf">
       <div class="pdf-bar">
@@ -189,7 +198,7 @@
 
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import request from '../../api/request'
 
 const projects = ref([])
@@ -223,6 +232,10 @@ const interrupted = ref(false)
 const pending = ref([])
 const dialogVisible = ref(false)
 const resuming = ref(false)
+const pendingLoading = ref(false)
+const textVisible = ref(false)
+const textTitle = ref('')
+const textContent = ref('')
 const pdfVisible = ref(false)
 const pdfCanvas = ref(null)
 const pdfPage = ref(1)
@@ -233,7 +246,7 @@ let pdfDoc = null
 let pdfFileId = null
 let pdfjsLib = null
 
-const allDecided = computed(() => pending.value.length > 0 && pending.value.every((r) => r.decision))
+const undecidedCount = computed(() => pending.value.filter((r) => !r.decision).length)
 
 const VERDICT = {
   pass: { label: '符合', type: 'success' },
@@ -265,6 +278,7 @@ function onProjectChange() {
   pending.value = []
   dialogVisible.value = false
   loadReport()
+  loadPending()
   loadPrechecks()
   loadConfirmations()
   loadGate()
@@ -307,9 +321,50 @@ async function runCheck() {
   }
 }
 
+async function loadPending() {
+  if (!pid.value) return
+  try {
+    const data = await request.get(`/projects/${pid.value}/check/pending`)
+    if (data.active && Array.isArray(data.pending_items) && data.pending_items.length) {
+      pending.value = data.pending_items.map((r) => ({ ...r, decision: null, note: '' }))
+      interrupted.value = true
+    } else {
+      pending.value = []
+    }
+  } catch {
+    pending.value = []
+  }
+}
+
+async function openPending() {
+  pendingLoading.value = true
+  try {
+    await loadPending()
+    if (!pending.value.length) {
+      ElMessage.warning('没有可恢复的中断（服务重启后中断会失效），请重新运行自查')
+      return
+    }
+    dialogVisible.value = true
+  } finally {
+    pendingLoading.value = false
+  }
+}
+
 async function submitResume() {
+  if (undecidedCount.value) {
+    try {
+      await ElMessageBox.confirm(
+        `还有 ${undecidedCount.value} 条未裁决，这些条款将保持「证据不足」，是否继续恢复流水线？`,
+        '确认提交',
+        { type: 'warning', confirmButtonText: '继续', cancelButtonText: '返回裁决' }
+      )
+    } catch {
+      return
+    }
+  }
   const decisions = {}
   for (const r of pending.value) {
+    if (!r.decision) continue
     decisions[r.requirement_id] = { verdict: r.decision, reason: r.note || `人工裁决：${VERDICT[r.decision]?.label || r.decision}` }
   }
   resuming.value = true
@@ -317,9 +372,15 @@ async function submitResume() {
     const data = await request.post(`/projects/${pid.value}/check/resume`, { decisions }, { timeout: 300000 })
     interrupted.value = false
     dialogVisible.value = false
+    pending.value = []
     summary.value = data
     ElMessage.success(`裁决已生效，流水线恢复完成：符合 ${data.pass} / 部分 ${data.partial} / 不符 ${data.fail}${data.verify_warnings ? `，${data.verify_warnings} 条引用校验告警` : ''}`)
     loadReport()
+    try {
+      progress.value = await request.get(`/projects/${pid.value}/check/progress`)
+    } catch {
+      /* 忽略 */
+    }
   } finally {
     resuming.value = false
   }
@@ -521,6 +582,11 @@ async function loadPdfjs() {
 }
 
 async function openPdf(row) {
+  // Word 招标文件不能用 PDF.js 打开，改为展示对应原文切片
+  if (!/\.pdf$/i.test(row.file_name || '')) {
+    await openTextChunk(row)
+    return
+  }
   pdfVisible.value = true
   pdfQuote.value = row.tender_quote || ''
   pdfLoading.value = true
@@ -533,8 +599,29 @@ async function openPdf(row) {
       pdfPages.value = pdfDoc.numPages
     }
     await gotoPage(Math.min(Math.max(row.source_page || 1, 1), pdfPages.value))
+  } catch (err) {
+    pdfVisible.value = false
+    pdfDoc = null
+    pdfFileId = null
+    ElMessage.error(`原文预览失败：${err?.message || '文件不是有效的 PDF，请查看 Word 原文切片'}`)
   } finally {
     pdfLoading.value = false
+  }
+}
+
+async function openTextChunk(row) {
+  try {
+    const chunks = await request.get(`/files/${row.file_id}/chunks`)
+    const quote = (row.tender_quote || '').trim().slice(0, 20)
+    const hit =
+      (quote && chunks.find((c) => (c.content || '').includes(quote))) ||
+      chunks.find((c) => c.page_no === row.source_page) ||
+      chunks[0]
+    textTitle.value = `招标文件原文（Word）· ${row.item_no}`
+    textContent.value = hit ? `${hit.chapter ? `【${hit.chapter}】\n` : ''}${hit.content}` : '未找到对应的原文切片'
+    textVisible.value = true
+  } catch (err) {
+    ElMessage.error(`读取原文失败：${err?.message || '未知错误'}`)
   }
 }
 

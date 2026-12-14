@@ -49,7 +49,11 @@ def main() -> int:
     docs = []
     for path in sorted(TEXT_DIR.glob("*.json")):
         payload = json.loads(path.read_text(encoding="utf-8"))
-        pages = [str(p) for p in (payload.get("pages") or []) if str(p).strip()]
+        pages = [
+            str(p.get("text") or "") if isinstance(p, dict) else str(p)
+            for p in (payload.get("pages") or [])
+        ]
+        pages = [p for p in pages if p.strip()]
         if not pages:
             continue
         docs.append({"path": path, "title": str(payload.get("title") or path.stem), "pages": pages})

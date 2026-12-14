@@ -130,6 +130,16 @@ def test_batch_confirm_requirements(pipeline, auth_headers, client):
     assert resp.status_code == 400
 
 
+def test_unwrap_imported_page_text():
+    """历史导入脚本把 {'page','text'} 字典写成 Word 段落，解析时应还原页码与正文。"""
+    from app.api.bidding import _unwrap_imported_text
+
+    page, text = _unwrap_imported_text("{'page': 2, 'text': '第一章\\n投标人须具备一级资质'}")
+    assert page == 2
+    assert text == "第一章\n投标人须具备一级资质"
+    assert _unwrap_imported_text("普通段落") == (0, "普通段落")
+
+
 def test_quick_review(pipeline, auth_headers, client):
     resp = client.get(f"/api/projects/{pipeline['pid']}/quick-review", headers=auth_headers)
     assert resp.status_code == 200, resp.text
@@ -168,6 +178,7 @@ def test_check_run_report_and_patch(pipeline, auth_headers, client):
     report = resp.json()["data"]
     assert report["summary"]["total"] == 3
     assert report["law_citation"]
+    assert all(i["file_name"] == "tender.pdf" for i in report["items"])
     verdicts = {i["category"]: i["verdict"] for i in report["items"]}
     assert verdicts["qualification"] == "pass"
     assert verdicts["performance"] == "partial"
@@ -527,6 +538,13 @@ def test_check_graph_interrupt_resume(pipeline, auth_headers, client, monkeypatc
     data = resp.json()["data"]
     assert data["interrupted"] is True
     assert data["pending_items"], "应有待人工裁决项"
+
+    # 关闭弹窗/刷新后可恢复待裁决清单
+    pending_resp = client.get(f"/api/projects/{pipeline['pid']}/check/pending", headers=auth_headers)
+    assert pending_resp.status_code == 200
+    pending_data = pending_resp.json()["data"]
+    assert pending_data["active"] is True
+    assert len(pending_data["pending_items"]) == len(data["pending_items"])
 
     # 人工裁决后恢复（并行 judge 返回顺序不定，明确选 formal 项保证确定性）
     target = next(p for p in data["pending_items"] if p["item_no"] == "R003")

@@ -368,23 +368,38 @@ def test_awards_and_competitors(client, auth_headers):
 
 def test_tasks_flow(pipeline, auth_headers, client):
     pid = pipeline["pid"]
-    # 从 fail/insufficient 生成任务（formal insufficient 1条）
-    resp = client.post(f"/api/projects/{pid}/tasks/generate", headers=auth_headers)
+    # 自查完成后自动生成任务，无需手动点"生成"
+    resp = client.post(f"/api/projects/{pid}/check/run", headers=auth_headers)
     assert resp.status_code == 200, resp.text
-    assert resp.json()["data"]["created"] >= 1
 
     resp = client.get("/api/tasks", headers=auth_headers, params={"project_id": pid})
     tasks = resp.json()["data"]
     auto_tasks = [t for t in tasks if t["source"] == "auto"]
     assert len(auto_tasks) >= 1
-    assert auto_tasks[0]["title"].startswith("补齐：")
+    assert any(t["title"].startswith("补齐：") for t in auto_tasks)
+    assert any(t["title"].startswith("确认抽取的要求") for t in auto_tasks)
 
-    # 手动建任务 + 更新状态
-    resp = client.post("/api/tasks", headers=auth_headers, json={"project_id": pid, "title": "准备投标保证金"})
-    task_id = resp.json()["data"]["id"]
-    resp = client.patch(f"/api/tasks/{task_id}", headers=auth_headers, json={"status": "doing", "assignee": "张三"})
+    # 手动同步幂等：不重复创建
+    resp = client.post(f"/api/projects/{pid}/tasks/generate", headers=auth_headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["data"]["created"] == 0
+
+    # 人工调整后被标记 manual_override，后续自动同步不再覆盖
+    target = next(t for t in auto_tasks if t["title"].startswith("补齐："))
+    resp = client.patch(f"/api/tasks/{target['id']}", headers=auth_headers, json={"status": "doing", "assignee": "张三"})
     assert resp.status_code == 200
     assert resp.json()["data"]["status"] == "doing"
+    client.post(f"/api/projects/{pid}/tasks/generate", headers=auth_headers)
+    tasks = client.get("/api/tasks", headers=auth_headers, params={"project_id": pid}).json()["data"]
+    kept = next(t for t in tasks if t["id"] == target["id"])
+    assert kept["status"] == "doing"
+    assert kept["manual_override"] is True
+
+    # 手动建任务
+    resp = client.post("/api/tasks", headers=auth_headers, json={"project_id": pid, "title": "准备投标保证金"})
+    task_id = resp.json()["data"]["id"]
+    resp = client.patch(f"/api/tasks/{task_id}", headers=auth_headers, json={"status": "doing", "assignee": "李四"})
+    assert resp.status_code == 200
 
     resp = client.get("/api/tasks", headers=auth_headers, params={"project_id": pid, "status": "doing"})
     assert any(t["id"] == task_id for t in resp.json()["data"])

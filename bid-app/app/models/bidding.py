@@ -289,6 +289,7 @@ class ProjectTask(Base):
     assignee: Mapped[str] = mapped_column(String(64), default="")
     status: Mapped[str] = mapped_column(String(16), default="todo", index=True)  # todo/doing/done
     source: Mapped[str] = mapped_column(String(16), default="manual")  # manual/auto
+    manual_override: Mapped[bool] = mapped_column(default=False)  # 人工改过状态/负责人，自动同步不再覆盖
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 

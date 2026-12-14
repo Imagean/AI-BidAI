@@ -5,8 +5,9 @@
         <el-select v-model="pid" placeholder="选择项目" style="width: 260px" filterable @change="onProjectChange">
           <el-option v-for="p in projects" :key="p.id" :label="p.name" :value="p.id" />
         </el-select>
-        <el-button type="primary" :disabled="!pid" :loading="genLoading" @click="generate">AI生成任务</el-button>
+        <el-button type="primary" :disabled="!pid" :loading="genLoading" @click="generate">同步任务</el-button>
         <el-button :disabled="!pid" @click="load">刷新</el-button>
+        <span class="hint">自查完成后自动生成/更新任务；手动修改后不再被自动覆盖</span>
       </div>
     </el-card>
 
@@ -19,7 +20,11 @@
           </template>
           <div class="cards">
             <el-card v-for="t in grouped[col.key]" :key="t.id" shadow="hover" class="task-card">
-              <div class="task-title">{{ t.title }}</div>
+              <div class="task-title">
+                {{ t.title }}
+                <el-tag v-if="t.source === 'auto'" size="small" type="info" effect="plain" class="src-tag">自动</el-tag>
+                <el-tag v-if="t.manual_override" size="small" type="warning" effect="plain" class="src-tag">人工调整</el-tag>
+              </div>
               <div class="task-foot">
                 <el-input
                   v-model="t.assignee"
@@ -43,7 +48,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import request from '../../api/request'
 
@@ -51,6 +56,7 @@ const projects = ref([])
 const pid = ref(null)
 const tasks = ref([])
 const genLoading = ref(false)
+let refreshTimer = null
 
 const COLUMNS = [
   { key: 'todo', label: '待办', next: 'doing' },
@@ -104,11 +110,20 @@ function advance(t, next) {
   updateTask(t, { status: next })
 }
 
-onMounted(loadProjects)
+onMounted(() => {
+  loadProjects()
+  // 自查在后台完成任务后，看板自动刷新
+  refreshTimer = setInterval(() => {
+    if (pid.value && !genLoading.value) load()
+  }, 10000)
+})
+onUnmounted(() => clearInterval(refreshTimer))
 </script>
 
 <style scoped>
 .toolbar { display: flex; gap: 10px; margin-bottom: 0; align-items: center; }
+.hint { color: #909399; font-size: 12px; }
+.src-tag { margin-left: 6px; }
 .col-title { font-weight: 600; }
 .col-title.todo { color: #909399; }
 .col-title.doing { color: #e6a23c; }

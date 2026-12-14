@@ -313,6 +313,9 @@ def build_check_graph(db, user_id: int):
         db.commit()
         summary = dict(summary)
         summary["verify_warnings"] = state.get("verify_warnings", 0)
+        from app.api.bidding import _sync_project_tasks
+
+        _sync_project_tasks(db, state["project_id"])
         write_audit(db, user, "run", "check_result",
                     f"项目 {state['project_id']} 符合性自查（{state['mode']}）：{summary}")
         progress.finish(state["project_id"], summary)

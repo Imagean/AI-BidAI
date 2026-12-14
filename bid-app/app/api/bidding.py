@@ -575,6 +575,7 @@ def extract_requirements(file_id: int, user: User = Depends(get_current_user), d
         db.add(item)
     db.commit()
     _sync_tender_chunks(db, project_id)  # 招标侧切片入向量库（失败静默）
+    _sync_project_tasks(db, project_id)  # 生成"确认抽取要求"待办
     write_audit(db, user, "create", "requirement_item", f"抽取要求 {seq} 条（mode={mode}，文件 {file_id}）")
     return ApiResponse(data={"count": seq, "mode": mode})
 
@@ -1254,6 +1255,7 @@ def _run_check_sync(project_id: int, user: User, db: Session):
     db.commit()
     summary["verify_warnings"] = verify_warnings
     progress.finish(project_id, summary)
+    _sync_project_tasks(db, project_id)
     write_audit(db, user, "run", "check_result", f"项目 {project_id} 符合性自查（{mode}）：{summary}")
     _notify_check_done(db, project_id, user.id, summary)
     return ApiResponse(data={**summary, "mode": mode})
@@ -3886,33 +3888,98 @@ def agent_stats(user: User = Depends(get_current_user), db: Session = Depends(ge
 
 
 # ---------- 13. 任务 ----------
+def _requirement_task_label(content: str) -> str:
+    """任务标题用的要求摘要：兼容历史导入的 {'page','text'} 文本，优先取要求句。"""
+    _, text = _unwrap_imported_text(content or "")
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    for line in lines:
+        if len(line) >= 8 and any(
+            key in line for key in ("须", "应当", "不得", "不低于", "不少于", "至少", "提供", "要求")
+        ):
+            return line[:30]
+    for line in lines:
+        if len(line) >= 4:
+            return line[:30]
+    return (lines[0] if lines else text)[:30]
+
+
+def _sync_project_tasks(db: Session, project_id: int) -> dict:
+    """按项目进度自动生成/更新任务：要求确认、自查缺项补齐、复检通过自动完成。
+
+    人工修改过（manual_override=True）的自动任务不再被自动覆盖。
+    """
+    results = db.query(CheckResult).filter(CheckResult.project_id == project_id).all()
+    reqs = {
+        r.id: r
+        for r in db.query(RequirementItem).filter(RequirementItem.project_id == project_id).all()
+    }
+    tasks = db.query(ProjectTask).filter(ProjectTask.project_id == project_id).all()
+    by_title = {t.title: t for t in tasks}
+    created = updated = 0
+
+    # 基线任务：要求抽取完成后提醒人工确认；自查完成后自动完成
+    if reqs:
+        title = f"确认抽取的要求（{len(reqs)} 条）"
+        task = by_title.get(title)
+        if task is None:
+            task = ProjectTask(
+                project_id=project_id,
+                title=title,
+                status="done" if results else "todo",
+                source="auto",
+            )
+            db.add(task)
+            by_title[title] = task
+            created += 1
+        elif task.source == "auto" and not task.manual_override:
+            want = "done" if results else "todo"
+            if task.status != want:
+                task.status = want
+                updated += 1
+
+    # 自查缺项 → 补齐任务；复检通过 → 自动完成（人工改过的不覆盖）
+    for result in results:
+        req = reqs.get(result.requirement_id)
+        if req is None:
+            continue
+        title = f"补齐：{_requirement_task_label(req.content)}"
+        if len(title) <= len("补齐：") + 2:
+            continue
+        task = by_title.get(title)
+        need_task = result.verdict in ("fail", "insufficient")
+        if task is None:
+            if need_task:
+                task = ProjectTask(project_id=project_id, title=title, status="todo", source="auto")
+                db.add(task)
+                by_title[title] = task
+                created += 1
+            continue
+        if task.source != "auto" or task.manual_override:
+            continue
+        if need_task and task.status == "done":
+            task.status = "todo"
+            updated += 1
+        elif not need_task and task.status != "done":
+            task.status = "done"
+            updated += 1
+
+    db.commit()
+    return {"created": created, "updated": updated}
+
+
 @router.post("/projects/{pid}/tasks/generate", response_model=ApiResponse)
 def tasks_generate(pid: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     _get_project(db, pid)
-    results = (
-        db.query(CheckResult)
-        .filter(CheckResult.project_id == pid, CheckResult.verdict.in_(["fail", "insufficient"]))
-        .all()
+    data = _sync_project_tasks(db, pid)
+    write_audit(
+        db, user, "create", "project_task",
+        f"项目 {pid} 同步任务：新增 {data['created']}、更新 {data['updated']}",
     )
-    existing_titles = {t.title for t in db.query(ProjectTask).filter(ProjectTask.project_id == pid).all()}
-    created = 0
-    for r in results:
-        req = db.get(RequirementItem, r.requirement_id)
-        if req is None:
-            continue
-        title = f"补齐：{req.content[:30]}"
-        if title in existing_titles:
-            continue
-        db.add(ProjectTask(project_id=pid, title=title, assignee="", status="todo", source="auto"))
-        existing_titles.add(title)
-        created += 1
-    db.commit()
-    write_audit(db, user, "create", "project_task", f"项目 {pid} 自动生成任务 {created} 条")
-    if created:
+    if data["created"]:
         from app.api.notify import push_notice
 
-        push_notice(db, user.id, f"已生成 {created} 条待办任务", f"项目 {pid} 根据自查缺项自动生成待办，请到任务看板分配处理。", "info")
-    return ApiResponse(data={"created": created})
+        push_notice(db, user.id, f"已生成 {data['created']} 条待办任务", f"项目 {pid} 根据进度自动生成待办，请到任务看板分配处理。", "info")
+    return ApiResponse(data=data)
 
 
 class TaskIn(BaseModel):
@@ -3948,6 +4015,7 @@ def list_tasks(
                 "assignee": t.assignee,
                 "status": t.status,
                 "source": t.source,
+                "manual_override": t.manual_override,
             }
             for t in rows
         ]
@@ -3973,6 +4041,7 @@ def patch_task(task_id: int, body: TaskPatch, user: User = Depends(get_current_u
         task.status = body.status
     if body.assignee is not None:
         task.assignee = body.assignee
+    task.manual_override = True
     db.commit()
     write_audit(db, user, "update", "project_task", f"更新任务 {task_id}")
     return ApiResponse(data={"id": task.id, "status": task.status, "assignee": task.assignee})

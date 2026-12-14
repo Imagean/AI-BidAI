@@ -1,0 +1,144 @@
+{
+  "eval_file": "data/eval/cv_test.jsonl",
+  "base_scene": "default",
+  "local_scene": "judge",
+  "results": [
+    {
+      "tag": "base(api:default)",
+      "total": 120,
+      "correct": 94,
+      "agreement": 0.7833,
+      "parsed_total": 120,
+      "parsed_agreement": 0.7833,
+      "invalid": 0,
+      "stub": 0,
+      "fallback": 0,
+      "errors": 0,
+      "latency_ms": {
+        "avg": 754,
+        "p50": 712,
+        "max": 1390
+      },
+      "per_category": {
+        "finance": {
+          "total": 20,
+          "correct": 12,
+          "agreement": 0.6
+        },
+        "formal": {
+          "total": 20,
+          "correct": 18,
+          "agreement": 0.9
+        },
+        "performance": {
+          "total": 20,
+          "correct": 14,
+          "agreement": 0.7
+        },
+        "qualification": {
+          "total": 20,
+          "correct": 16,
+          "agreement": 0.8
+        },
+        "score": {
+          "total": 20,
+          "correct": 18,
+          "agreement": 0.9
+        },
+        "tech": {
+          "total": 20,
+          "correct": 16,
+          "agreement": 0.8
+        }
+      },
+      "confusion": {
+        "pass": {
+          "pass": 29,
+          "insufficient": 1
+        },
+        "partial": {
+          "partial": 25,
+          "fail": 1,
+          "pass": 4
+        },
+        "fail": {
+          "partial": 7,
+          "fail": 20,
+          "pass": 3
+        },
+        "insufficient": {
+          "fail": 9,
+          "pass": 1,
+          "insufficient": 20
+        }
+      }
+    },
+    {
+      "tag": "local(v6:judge)",
+      "total": 120,
+      "correct": 111,
+      "agreement": 0.925,
+      "parsed_total": 120,
+      "parsed_agreement": 0.925,
+      "invalid": 0,
+      "stub": 0,
+      "fallback": 0,
+      "errors": 0,
+      "latency_ms": {
+        "avg": 1286,
+        "p50": 1232,
+        "max": 2819
+      },
+      "per_category": {
+        "finance": {
+          "total": 20,
+          "correct": 18,
+          "agreement": 0.9
+        },
+        "formal": {
+          "total": 20,
+          "correct": 18,
+          "agreement": 0.9
+        },
+        "performance": {
+          "total": 20,
+          "correct": 16,
+          "agreement": 0.8
+        },
+        "qualification": {
+          "total": 20,
+          "correct": 19,
+          "agreement": 0.95
+        },
+        "score": {
+          "total": 20,
+          "correct": 20,
+          "agreement": 1.0
+        },
+        "tech": {
+          "total": 20,
+          "correct": 20,
+          "agreement": 1.0
+        }
+      },
+      "confusion": {
+        "pass": {
+          "pass": 30
+        },
+        "partial": {
+          "partial": 26,
+          "fail": 1,
+          "pass": 3
+        },
+        "fail": {
+          "fail": 25,
+          "partial": 2,
+          "pass": 3
+        },
+        "insufficient": {
+          "insufficient": 30
+        }
+      }
+    }
+  ]
+}

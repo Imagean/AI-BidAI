@@ -3,6 +3,7 @@
 用法：
     python scripts/start_all.py              # 后台启动全部服务
     python scripts/start_all.py --no-worker  # 不启动异步 worker
+    python scripts/start_all.py --with-local-llm  # 同时启动本地 v6 推理服务（8005）
     python scripts/start_all.py --stop       # 停止全部服务
 
 服务：bid-app 8001、data-platform 8002、eval-platform 8003、model-gateway 8004、
@@ -30,14 +31,25 @@ def _npm_command() -> str:
     return shutil.which("npm.cmd") or shutil.which("npm") or "npm"
 
 
-def services() -> list[dict]:
-    return [
+def services(include_local: bool = False) -> list[dict]:
+    items = [
         {"name": "bid-app", "port": 8001, "cwd": "bid-app", "cmd": [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8001"]},
         {"name": "data-platform", "port": 8002, "cwd": "data-platform", "cmd": [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8002"]},
         {"name": "eval-platform", "port": 8003, "cwd": "eval-platform", "cmd": [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8003"]},
         {"name": "model-gateway", "port": 8004, "cwd": "model-gateway", "cmd": [sys.executable, "-m", "uvicorn", "app.main:app", "--host", "127.0.0.1", "--port", "8004"]},
         {"name": "web", "port": 5173, "cwd": "web", "cmd": [_npm_command(), "run", "dev"]},
     ]
+    merged = ROOT / "training" / "output" / "qwen25-7b-bidstyle-v6-merged"
+    if include_local and merged.exists():
+        items.append(
+            {
+                "name": "local-llm",
+                "port": 8005,
+                "cwd": ".",
+                "cmd": [sys.executable, "scripts/local_llm_server.py"],
+            }
+        )
+    return items
 
 
 def port_in_use(port: int) -> bool:
@@ -84,10 +96,11 @@ def _spawn(name: str, cwd: Path, cmd: list[str]) -> int:
     return process.pid
 
 
-def start(no_worker: bool = False) -> int:
+def start(no_worker: bool = False, include_local: bool = False) -> int:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     pids = _load_pids()
-    for svc in services():
+    svc_list = services(include_local)
+    for svc in svc_list:
         if port_in_use(svc["port"]):
             print(f"[跳过] {svc['name']} 已在端口 {svc['port']} 运行")
             continue
@@ -107,7 +120,7 @@ def start(no_worker: bool = False) -> int:
     _save_pids(pids)
     time.sleep(8)
     print("\n服务状态：")
-    for svc in services():
+    for svc in svc_list:
         print(f"  {svc['name']:<14} {svc['port']:>5}  {'UP' if port_in_use(svc['port']) else 'DOWN'}")
     print("\n前端入口：http://localhost:5173（admin / admin123）")
     print("停止服务：python scripts/start_all.py --stop")
@@ -225,10 +238,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="智标 BidAI 本地服务一键启停")
     parser.add_argument("--stop", action="store_true", help="停止全部服务")
     parser.add_argument("--no-worker", action="store_true", help="不启动异步 worker")
+    parser.add_argument(
+        "--with-local-llm", action="store_true",
+        help="同时启动本地 v6 推理服务（需已合并模型，占约 3.5GB 显存）",
+    )
     args = parser.parse_args()
     if args.stop:
         return stop()
-    return start(no_worker=args.no_worker)
+    return start(no_worker=args.no_worker, include_local=args.with_local_llm)
 
 
 if __name__ == "__main__":

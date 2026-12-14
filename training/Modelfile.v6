@@ -1,0 +1,3 @@
+FROM ./output/qwen25-7b-bidstyle-v6-merged
+PARAMETER temperature 0
+PARAMETER num_ctx 4096

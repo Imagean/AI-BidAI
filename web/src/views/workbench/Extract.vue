@@ -89,8 +89,23 @@
           <el-option v-for="(label, key) in CATS" :key="key" :label="label" :value="key" />
         </el-select>
         <el-button @click="loadReqs">刷新</el-button>
+        <el-button
+          type="primary"
+          plain
+          :disabled="!selectedUnconfirmed.length"
+          :loading="batchConfirming"
+          @click="confirmSelected"
+        >确认选中（{{ selectedUnconfirmed.length }}）</el-button>
+        <el-button
+          type="success"
+          :disabled="!unconfirmedCount"
+          :loading="batchConfirming"
+          @click="confirmAll"
+        >全选确认（{{ unconfirmedCount }}）</el-button>
+        <span class="hint">已确认 {{ reqs.length - unconfirmedCount }} / {{ reqs.length }}</span>
       </div>
-      <el-table :data="reqs" v-loading="reqLoading">
+      <el-table :data="reqs" v-loading="reqLoading" @selection-change="onSelectionChange">
+        <el-table-column type="selection" width="46" :selectable="(row) => !row.confirmed" />
         <el-table-column prop="item_no" label="条目号" width="90" />
         <el-table-column label="条款性质" width="120">
           <template #default="{ row }">
@@ -132,8 +147,8 @@
 </template>
 
 <script setup>
-import { onMounted, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { computed, onMounted, ref } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import request from '../../api/request'
 
 const projects = ref([])
@@ -147,6 +162,10 @@ const review = ref(null)
 const category = ref('')
 const reqs = ref([])
 const reqLoading = ref(false)
+const selectedRows = ref([])
+const batchConfirming = ref(false)
+const unconfirmedCount = computed(() => reqs.value.filter((r) => !r.confirmed).length)
+const selectedUnconfirmed = computed(() => selectedRows.value.filter((r) => !r.confirmed))
 const detecting = ref(false)
 const conflicts = ref([])
 const clarifying = ref(false)
@@ -283,8 +302,50 @@ async function loadReqs() {
   try {
     const data = await request.get(`/projects/${pid.value}/requirements`, { params: { category: category.value || undefined } })
     reqs.value = Array.isArray(data) ? data : data.items || []
+    selectedRows.value = []
   } finally {
     reqLoading.value = false
+  }
+}
+
+function onSelectionChange(rows) {
+  selectedRows.value = rows
+}
+
+async function confirmSelected() {
+  const ids = selectedUnconfirmed.value.map((r) => r.id)
+  if (!ids.length) return
+  batchConfirming.value = true
+  try {
+    const data = await request.post(`/projects/${pid.value}/requirements/confirm`, { ids })
+    ElMessage.success(`已确认 ${data.updated} 条要求`)
+    await loadReqs()
+  } finally {
+    batchConfirming.value = false
+  }
+}
+
+async function confirmAll() {
+  if (!unconfirmedCount.value) return
+  try {
+    await ElMessageBox.confirm(
+      `将当前筛选下 ${unconfirmedCount.value} 条待确认要求全部标记为已确认？`,
+      '全选确认',
+      { type: 'warning', confirmButtonText: '全部确认', cancelButtonText: '取消' }
+    )
+  } catch {
+    return
+  }
+  batchConfirming.value = true
+  try {
+    const data = await request.post(`/projects/${pid.value}/requirements/confirm`, {
+      all: true,
+      category: category.value || '',
+    })
+    ElMessage.success(`已确认 ${data.updated} 条要求`)
+    await loadReqs()
+  } finally {
+    batchConfirming.value = false
   }
 }
 
@@ -299,6 +360,7 @@ onMounted(loadProjects)
 
 <style scoped>
 .toolbar { display: flex; gap: 10px; margin-bottom: 12px; align-items: center; }
+.hint { color: #909399; font-size: 12px; }
 .review { line-height: 1.8; }
 .review-num { margin-right: 8px; font-weight: 600; }
 .advice { color: #606266; margin-top: 4px; }

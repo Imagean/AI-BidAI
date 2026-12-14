@@ -617,6 +617,35 @@ def patch_requirement(
     return ApiResponse(data={"id": item.id, "confirmed": item.confirmed, "clause_nature": item.clause_nature})
 
 
+class RequirementBatchConfirmIn(BaseModel):
+    ids: list[int] = Field(default_factory=list)
+    all: bool = False
+    category: str = ""
+
+
+@router.post("/projects/{project_id}/requirements/confirm", response_model=ApiResponse)
+def batch_confirm_requirements(
+    project_id: int,
+    body: RequirementBatchConfirmIn,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """批量确认要求（全选确认）：按 ids 或当前类别全部确认。"""
+    _get_project(db, project_id)
+    q = db.query(RequirementItem).filter(RequirementItem.project_id == project_id)
+    if body.ids:
+        q = q.filter(RequirementItem.id.in_(body.ids))
+    elif body.all:
+        if body.category:
+            q = q.filter(RequirementItem.category == body.category)
+    else:
+        raise HTTPException(status_code=400, detail="请选择要确认的要求")
+    updated = q.update({RequirementItem.confirmed: True}, synchronize_session=False)
+    db.commit()
+    write_audit(db, user, "update", "requirement_item", f"项目 {project_id} 批量确认要求 {updated} 条")
+    return ApiResponse(data={"updated": updated})
+
+
 # ---------- 3. 项目快评 ----------
 CERT_LEVELS = ("特级", "一级", "二级", "三级", "甲级", "乙级")
 

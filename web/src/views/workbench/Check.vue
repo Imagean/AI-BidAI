@@ -92,6 +92,8 @@
       <div class="toolbar">
         <el-button type="primary" :disabled="!pid" :loading="genPre" @click="genPrecheck">生成清单</el-button>
         <el-button type="warning" :disabled="!prechecks.length" :loading="autoPre" @click="autoPrecheck">自动预检</el-button>
+        <el-button size="small" :disabled="!prechecks.length || preBulk" :loading="preBulk" @click="toggleAllPrechecks(true)">全选</el-button>
+        <el-button size="small" :disabled="!prechecks.length || preBulk" @click="toggleAllPrechecks(false)">取消全选</el-button>
         <el-button type="success" :disabled="!prechecks.length" @click="confirmPrecheck">全部确认</el-button>
         <span v-if="lastConfirm" class="hint">上次确认：{{ lastConfirm.confirmed_by }} {{ lastConfirm.created_at?.slice(0, 19) }}</span>
       </div>
@@ -114,6 +116,14 @@
       </div>
       <el-table :data="prechecks" v-loading="preLoading">
         <el-table-column label="检查项" min-width="420">
+          <template #header>
+            <el-checkbox
+              :model-value="allChecked"
+              :indeterminate="someChecked && !allChecked"
+              :disabled="!prechecks.length || preBulk"
+              @change="toggleAllPrechecks"
+            >检查项</el-checkbox>
+          </template>
           <template #default="{ row }">
             <el-checkbox :model-value="row.checked" @change="(v) => togglePrecheck(row, v)">{{ row.item_name }}</el-checkbox>
           </template>
@@ -206,6 +216,9 @@ const priceChecking = ref(false)
 const finalizing = ref(false)
 const submitting = ref(false)
 const preLoading = ref(false)
+const preBulk = ref(false)
+const allChecked = computed(() => prechecks.value.length > 0 && prechecks.value.every((r) => r.checked))
+const someChecked = computed(() => prechecks.value.some((r) => r.checked))
 const interrupted = ref(false)
 const pending = ref([])
 const dialogVisible = ref(false)
@@ -415,6 +428,23 @@ async function togglePrecheck(row, checked) {
   await request.patch(`/precheck/${row.id}`, { checked })
   row.checked = checked
   loadGate()
+}
+
+async function toggleAllPrechecks(checked) {
+  const value = checked === true
+  const rows = prechecks.value.filter((r) => r.checked !== value)
+  if (!rows.length) return
+  preBulk.value = true
+  try {
+    for (const row of rows) {
+      await request.patch(`/precheck/${row.id}`, { checked: value })
+      row.checked = value
+    }
+    ElMessage.success(value ? `已全选 ${rows.length} 项` : `已取消全选 ${rows.length} 项`)
+    loadGate()
+  } finally {
+    preBulk.value = false
+  }
 }
 
 async function confirmPrecheck() {

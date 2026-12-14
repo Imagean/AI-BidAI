@@ -49,6 +49,13 @@
             <el-button
               v-if="filters.status === 'ai_draft'"
               size="small"
+              :disabled="!selectedDrafts.length"
+              :loading="confirming"
+              @click="confirmSelected"
+            >确认选中（{{ selectedDrafts.length }}）</el-button>
+            <el-button
+              v-if="filters.status === 'ai_draft'"
+              size="small"
               :loading="confirming"
               @click="confirmPage"
             >确认本页 AI 草稿</el-button>
@@ -79,7 +86,12 @@
         </el-col>
       </el-row>
 
-      <el-table :data="items" v-loading="loading" size="small" border>
+      <el-table :data="items" v-loading="loading" size="small" border @selection-change="onSelectionChange">
+        <el-table-column
+          type="selection"
+          width="44"
+          :selectable="(row) => row.label_status === 'ai_draft' && !!row.expected"
+        />
         <el-table-column prop="id" label="ID" width="110" />
         <el-table-column label="类别" width="110">
           <template #default="{ row }">
@@ -169,6 +181,8 @@ const loading = ref(false)
 const savingId = ref('')
 const exporting = ref(false)
 const confirming = ref(false)
+const selectedRows = ref([])
+const selectedDrafts = computed(() => selectedRows.value.filter((r) => r.label_status === 'ai_draft' && r.expected))
 const progress = ref({
   total: 0,
   labeled: 0,
@@ -190,6 +204,7 @@ async function load() {
     items.value = data.items
     total.value = data.total
     progress.value = data.progress
+    selectedRows.value = []
   } finally {
     loading.value = false
   }
@@ -222,6 +237,37 @@ async function save(row) {
     await load()
   } finally {
     savingId.value = ''
+  }
+}
+
+function onSelectionChange(rows) {
+  selectedRows.value = rows
+}
+
+async function confirmSelected() {
+  const rows = selectedDrafts.value
+  if (!rows.length) return
+  try {
+    await ElMessageBox.confirm(
+      `将选中的 ${rows.length} 条 AI 草稿标记为人工确认？请先抽查资料面与判定是否自洽。`,
+      '确认标注',
+      { type: 'warning', confirmButtonText: '确认', cancelButtonText: '取消' }
+    )
+  } catch {
+    return
+  }
+  confirming.value = true
+  try {
+    for (const row of rows) {
+      await request.patch(`/real-eval/items/${row.id}`, {
+        expected: row.expected,
+        materials: row.materials || '',
+      })
+    }
+    ElMessage.success(`已确认选中 ${rows.length} 条`)
+    await load()
+  } finally {
+    confirming.value = false
   }
 }
 

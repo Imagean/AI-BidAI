@@ -103,6 +103,33 @@ def test_extract_requirements(pipeline, auth_headers, client):
     assert resp.json()["data"]["confirmed"] is True
 
 
+def test_batch_confirm_requirements(pipeline, auth_headers, client):
+    """F4：全选确认——按 ids 批量确认与按类别全部确认。"""
+    client.post(f"/api/files/{pipeline['fid']}/extract", headers=auth_headers)
+    items = client.get(f"/api/projects/{pipeline['pid']}/requirements", headers=auth_headers).json()["data"]["items"]
+
+    resp = client.post(
+        f"/api/projects/{pipeline['pid']}/requirements/confirm",
+        headers=auth_headers,
+        json={"ids": [items[0]["id"]]},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["data"]["updated"] == 1
+
+    resp = client.post(
+        f"/api/projects/{pipeline['pid']}/requirements/confirm",
+        headers=auth_headers,
+        json={"all": True, "category": "formal"},
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["data"]["updated"] == 1
+
+    resp = client.post(
+        f"/api/projects/{pipeline['pid']}/requirements/confirm", headers=auth_headers, json={}
+    )
+    assert resp.status_code == 400
+
+
 def test_quick_review(pipeline, auth_headers, client):
     resp = client.get(f"/api/projects/{pipeline['pid']}/quick-review", headers=auth_headers)
     assert resp.status_code == 200, resp.text

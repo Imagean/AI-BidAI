@@ -11,6 +11,8 @@ import hashlib
 import logging
 import math
 import re
+import threading
+import time
 
 from app.core.config import get_settings
 
@@ -24,9 +26,12 @@ COLLECTIONS = {
 }
 
 _client = None
+_client_failed_at = 0.0
 _embed_model = None
 _reranker = None
 _rerank_unavailable = False
+# 并行判定分支会同时首次触发初始化，加锁避免重复加载模型/客户端
+_INIT_LOCK = threading.Lock()
 
 
 # ---------- Embedding ----------
@@ -69,42 +74,51 @@ def _get_embed_fn():
     global _embed_model
     if _embed_model is not None:
         return _embed_model
-    model_name = get_settings().EMBEDDING_MODEL
-    if model_name:
-        try:
-            from sentence_transformers import SentenceTransformer
-
-            _embed_model = STEncodeFunction(SentenceTransformer(model_name))
+    with _INIT_LOCK:
+        if _embed_model is not None:
             return _embed_model
-        except Exception as exc:  # noqa: BLE001 模型缺失/下载失败 → 保底
-            logger.warning(f"Embedding 模型 {model_name} 加载失败，回退 HashEmbedding: {exc}")
-    _embed_model = HashEmbeddingFunction()
-    return _embed_model
+        model_name = get_settings().EMBEDDING_MODEL
+        if model_name:
+            try:
+                from sentence_transformers import SentenceTransformer
+
+                _embed_model = STEncodeFunction(SentenceTransformer(model_name))
+                return _embed_model
+            except Exception as exc:  # noqa: BLE001 模型缺失/下载失败 → 保底
+                logger.warning(f"Embedding 模型 {model_name} 加载失败，回退 HashEmbedding: {exc}")
+        _embed_model = HashEmbeddingFunction()
+        return _embed_model
 
 
 # ---------- Client / Collection ----------
 def get_client():
     """按配置链获取 Chroma client；不可用返回 None（调用方静默回退）。"""
-    global _client
+    global _client, _client_failed_at
     if _client is not None:
         return _client
-    settings = get_settings()
-    try:
-        import chromadb
+    with _INIT_LOCK:
+        if _client is not None:
+            return _client
+        if time.time() - _client_failed_at < 60:
+            return None
+        settings = get_settings()
+        try:
+            import chromadb
 
-        if settings.CHROMA_URL:
-            _client = chromadb.HttpClient(host=settings.CHROMA_URL.split("//")[-1].split(":")[0],
-                                          port=int(settings.CHROMA_URL.rsplit(":", 1)[-1]))
-        elif settings.CHROMA_PATH == ":ephemeral:":
-            _client = chromadb.EphemeralClient()
-        else:
-            _client = chromadb.PersistentClient(path=settings.CHROMA_PATH)
-        _client.heartbeat()
-        return _client
-    except Exception as exc:  # noqa: BLE001
-        logger.warning(f"Chroma 不可用，RAG 静默降级: {exc}")
-        _client = None
-        return None
+            if settings.CHROMA_URL:
+                _client = chromadb.HttpClient(host=settings.CHROMA_URL.split("//")[-1].split(":")[0],
+                                              port=int(settings.CHROMA_URL.rsplit(":", 1)[-1]))
+            elif settings.CHROMA_PATH == ":ephemeral:":
+                _client = chromadb.EphemeralClient()
+            else:
+                _client = chromadb.PersistentClient(path=settings.CHROMA_PATH)
+            _client.heartbeat()
+            return _client
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"Chroma 不可用，RAG 静默降级: {exc}")
+            _client = None
+            _client_failed_at = time.time()
+            return None
 
 
 def _get_reranker():
@@ -133,8 +147,9 @@ def _sigmoid(value: float) -> float:
 
 def reset_client():
     """测试/重连用：清空缓存的 client、Embedding 与重排模型。"""
-    global _client, _embed_model, _reranker, _rerank_unavailable
+    global _client, _client_failed_at, _embed_model, _reranker, _rerank_unavailable
     _client = None
+    _client_failed_at = 0.0
     _embed_model = None
     _reranker = None
     _rerank_unavailable = False

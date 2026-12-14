@@ -62,6 +62,20 @@ def startup():
     init_schema()
     seed_default_roles_admin()
     seed_law_docs()
+    if settings.DATABASE_URL != "sqlite://":
+        # 后台预热向量库与 Embedding 模型，避免重启后首个 RAG 请求等待十几秒
+        import threading
+
+        def _warm_rag() -> None:
+            try:
+                from app.rag.vector_store import _get_embed_fn, get_client
+
+                if get_client() is not None:
+                    _get_embed_fn()
+            except Exception:  # noqa: BLE001 RAG 不可用时静默降级
+                pass
+
+        threading.Thread(target=_warm_rag, name="rag-warmup", daemon=True).start()
 
 
 def init_schema() -> None:

@@ -1442,11 +1442,15 @@ def check_report(project_id: int, user: User = Depends(get_current_user), db: Se
     first_citation = ""
     cited = bilateral = 0
     for item in items:
-        key = (item["category"], (item["tender_quote"] or "")[:20])
-        if key not in law_cache:
-            law_cache[key] = _pick_law(db, item["category"], item["tender_quote"] or "")
         row = row_map.get(item["id"])
-        item["law_citation"] = (row.law_citation if row and row.law_citation else law_cache[key])
+        citation = row.law_citation if row and row.law_citation else ""
+        if not citation:
+            # 仅老数据缺法条时才回退实时匹配，避免每次打开报告重复走 RAG
+            key = (item["category"], (item["tender_quote"] or "")[:20])
+            if key not in law_cache:
+                law_cache[key] = _pick_law(db, item["category"], item["tender_quote"] or "")
+            citation = law_cache[key]
+        item["law_citation"] = citation
         item["citation_ok"] = bool(row.citation_ok) if row else False
         if item["law_citation"]:
             cited += 1

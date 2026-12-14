@@ -8,6 +8,7 @@
 """
 import argparse
 import os
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -26,6 +27,8 @@ import uvicorn  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 STATE: dict = {}
+# 串行化推理：并发请求排队，避免显存/内存叠加
+_INFER_LOCK = threading.Lock()
 
 app = FastAPI(title="智标 BidAI - 本地微调模型", version="1.0.0")
 
@@ -39,7 +42,7 @@ class ChatRequest(BaseModel):
     model: str = ""
     messages: list[Message]
     temperature: float = Field(default=0.0, ge=0.0, le=2.0)
-    max_tokens: int = Field(default=64, ge=1, le=1024)
+    max_tokens: int = Field(default=64, ge=1, le=512)
     stream: bool = False
 
 
@@ -88,6 +91,7 @@ def chat(body: ChatRequest):
     model = STATE["model"]
     messages = [m.model_dump() for m in body.messages]
     prompt = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    prompt = prompt[:6000]  # 限制输入长度，避免超长上下文拖垮 CPU/显存
     ids = tokenizer(prompt, return_tensors="pt").to(model.device)
     temperature = body.temperature or 0.0
     gen_kwargs = {
@@ -97,11 +101,16 @@ def chat(body: ChatRequest):
     }
     if temperature > 0:
         gen_kwargs.update(temperature=temperature, top_p=1.0)
-    with torch.no_grad():
-        out = model.generate(**ids, **gen_kwargs)
-    text = tokenizer.decode(out[0][ids["input_ids"].shape[1]:], skip_special_tokens=True)
-    prompt_tokens = int(ids["input_ids"].shape[1])
-    completion_tokens = int(out.shape[1] - prompt_tokens)
+    try:
+        with _INFER_LOCK, torch.no_grad():
+            out = model.generate(**ids, **gen_kwargs)
+        prompt_tokens = int(ids["input_ids"].shape[1])
+        completion_tokens = int(out.shape[1] - prompt_tokens)
+        text = tokenizer.decode(out[0][prompt_tokens:], skip_special_tokens=True)
+    finally:
+        del ids
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
     return {
         "id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
         "object": "chat.completion",

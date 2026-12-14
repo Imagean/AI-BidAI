@@ -425,6 +425,17 @@ def test_match_cert_skips_expired():
     )
     assert _match_cert(req, [valid]) is valid
 
+    # LangGraph state 中证书为 dict、valid_until 为 ISO 字符串，同样要过滤过期
+    assert _match_cert(
+        req, [{"cert_name": "建筑业企业资质证书（一级）", "cert_level": "一级", "valid_until": "2999-12-31"}]
+    )
+    assert (
+        _match_cert(
+            req, [{"cert_name": "建筑业企业资质证书（一级）", "cert_level": "一级", "valid_until": "2000-01-01"}]
+        )
+        is None
+    )
+
 
 def test_bidding_requires_auth(client):
     assert client.get("/api/company/certs").status_code == 401
@@ -506,6 +517,37 @@ def test_check_graph_interrupt_resume(pipeline, auth_headers, client, monkeypatc
     assert human["judge_path"] == "human"
     assert human["verdict"] == "pass"
     assert "人工" in human["reason"]
+
+
+def test_check_signoff_flow(pipeline, client, auth_headers):
+    """F6：图末尾签发 interrupt → resume 签发 → 版本化报告；手工签发递增版本。"""
+    client.post(f"/api/files/{pipeline['fid']}/extract", headers=auth_headers)
+    resp = client.post(
+        f"/api/projects/{pipeline['pid']}/check/run", headers=auth_headers, json={"require_signoff": True}
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]
+    assert data["interrupted"] is True and data["stage"] == "signoff"
+
+    resp = client.post(
+        f"/api/projects/{pipeline['pid']}/check/resume",
+        headers=auth_headers,
+        json={"decisions": {"action": "sign", "signed_by": "admin", "note": "图内签发"}},
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]
+    assert data["signed"] is True and data["report_version"] == 1, data
+
+    report = client.get(f"/api/projects/{pipeline['pid']}/check/report", headers=auth_headers).json()["data"]
+    assert report["signed"]["version"] == 1
+    assert report["signed"]["note"] == "图内签发"
+    assert report["citation_stats"]["total"] == report["summary"]["total"]
+
+    resp = client.post(
+        f"/api/projects/{pipeline['pid']}/check/sign", headers=auth_headers, json={"note": "手工补签"}
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["data"]["version"] == 2
 
 
 def test_verify_citation():
@@ -644,8 +686,16 @@ def test_bid_doc_preview_sign_and_export(pipeline, client, auth_headers):
         f"/api/projects/{pid}/bid-doc/preview", headers=auth_headers, params={"draft_version": 2}
     ).json()["data"]
     assert preview["mode"] == "draft"
-    assert preview["pages"] == 3
-    assert [s["title"] for s in preview["sections"]] == ["投标函", "资质证明", "技术应答"]
+    assert preview["pages"] == 5
+    assert [s["no"] for s in preview["sections"]] == [1, 2, 3, 4, 5]
+    assert [s["title"] for s in preview["sections"]] == [
+        "投标函",
+        "资格证明文件",
+        "商务应答",
+        "技术应答",
+        "报价文件",
+    ]
+    assert [t["title"] for t in preview["toc"]] == [s["title"] for s in preview["sections"]]
 
     sign = client.post(
         f"/api/projects/{pid}/bid-doc/sign", headers=auth_headers, json={"draft_version": 2, "note": "首版签发"}
@@ -654,7 +704,7 @@ def test_bid_doc_preview_sign_and_export(pipeline, client, auth_headers):
     signed = sign.json()["data"]
     assert signed["version"] == 1
     assert signed["draft_version"] == 2
-    assert signed["section_count"] == 3
+    assert signed["section_count"] == 5
 
     versions = client.get(f"/api/projects/{pid}/bid-doc/versions", headers=auth_headers).json()["data"]
     assert len(versions) == 1

@@ -13,6 +13,7 @@
 import argparse
 import csv
 import json
+import os
 import re
 import sqlite3
 import sys
@@ -97,6 +98,7 @@ def llm_extract(text: str, start: int, end: int, gateway: str) -> list[dict]:
             resp = httpx.post(
                 f"{gateway}/llm/chat",
                 json={"messages": [{"role": "user", "content": prompt}], "temperature": 0},
+                headers={"X-API-Key": os.environ["GATEWAY_API_KEY"]} if os.environ.get("GATEWAY_API_KEY") else None,
                 timeout=180,
             )
             resp.raise_for_status()

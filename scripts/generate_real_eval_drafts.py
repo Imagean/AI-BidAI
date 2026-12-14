@@ -17,6 +17,7 @@
 """
 import argparse
 import json
+import os
 import sqlite3
 import sys
 from collections import Counter, defaultdict
@@ -80,6 +81,7 @@ def _generate(target: str, content: str, title: str, gateway: str) -> tuple[str,
         resp = httpx.post(
             f"{gateway}/llm/chat",
             json={"messages": [{"role": "user", "content": prompt}], "temperature": 0.2},
+            headers={"X-API-Key": os.environ["GATEWAY_API_KEY"]} if os.environ.get("GATEWAY_API_KEY") else None,
             timeout=120,
         )
         resp.raise_for_status()

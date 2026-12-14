@@ -299,3 +299,12 @@ def test_local_route_falls_back_to_api(monkeypatch):
     assert data["content"] == "云端兜底应答"
     assert len(calls) == 2
     client.delete("/routes/qa")
+
+def test_api_key_guard(monkeypatch):
+    """配置 GATEWAY_API_KEY 后业务接口需 X-API-Key，健康检查免鉴权。"""
+    from app import main as main_mod
+
+    monkeypatch.setattr(main_mod.settings, "GATEWAY_API_KEY", "secret-key")
+    assert client.get("/health").status_code == 200
+    assert client.get("/calls/stats").status_code == 401
+    assert client.get("/calls/stats", headers={"X-API-Key": "secret-key"}).status_code == 200

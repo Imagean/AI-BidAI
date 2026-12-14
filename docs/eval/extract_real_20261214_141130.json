@@ -1,0 +1,261 @@
+{
+  "docs": 31,
+  "gold_items": 480,
+  "predicted_items": 4629,
+  "matched": 460,
+  "recall": 0.9583,
+  "precision_lower_bound": 0.0994,
+  "f1_lower_bound": 0.1801,
+  "per_category_recall": {
+    "finance": {
+      "matched": 77,
+      "total": 80,
+      "recall": 0.9625
+    },
+    "formal": {
+      "matched": 79,
+      "total": 80,
+      "recall": 0.9875
+    },
+    "performance": {
+      "matched": 74,
+      "total": 80,
+      "recall": 0.925
+    },
+    "qualification": {
+      "matched": 75,
+      "total": 80,
+      "recall": 0.9375
+    },
+    "score": {
+      "matched": 78,
+      "total": 80,
+      "recall": 0.975
+    },
+    "tech": {
+      "matched": 77,
+      "total": 80,
+      "recall": 0.9625
+    }
+  },
+  "per_doc": [
+    {
+      "doc_id": 104,
+      "gold": 25,
+      "predicted": 239,
+      "matched": 24,
+      "recall": 0.96
+    },
+    {
+      "doc_id": 105,
+      "gold": 25,
+      "predicted": 150,
+      "matched": 24,
+      "recall": 0.96
+    },
+    {
+      "doc_id": 106,
+      "gold": 23,
+      "predicted": 155,
+      "matched": 22,
+      "recall": 0.9565
+    },
+    {
+      "doc_id": 107,
+      "gold": 23,
+      "predicted": 139,
+      "matched": 22,
+      "recall": 0.9565
+    },
+    {
+      "doc_id": 108,
+      "gold": 22,
+      "predicted": 178,
+      "matched": 21,
+      "recall": 0.9545
+    },
+    {
+      "doc_id": 109,
+      "gold": 25,
+      "predicted": 292,
+      "matched": 22,
+      "recall": 0.88
+    },
+    {
+      "doc_id": 110,
+      "gold": 20,
+      "predicted": 171,
+      "matched": 18,
+      "recall": 0.9
+    },
+    {
+      "doc_id": 113,
+      "gold": 19,
+      "predicted": 191,
+      "matched": 19,
+      "recall": 1.0
+    },
+    {
+      "doc_id": 114,
+      "gold": 16,
+      "predicted": 126,
+      "matched": 13,
+      "recall": 0.8125
+    },
+    {
+      "doc_id": 115,
+      "gold": 17,
+      "predicted": 121,
+      "matched": 15,
+      "recall": 0.8824
+    },
+    {
+      "doc_id": 116,
+      "gold": 15,
+      "predicted": 90,
+      "matched": 14,
+      "recall": 0.9333
+    },
+    {
+      "doc_id": 117,
+      "gold": 19,
+      "predicted": 170,
+      "matched": 18,
+      "recall": 0.9474
+    },
+    {
+      "doc_id": 118,
+      "gold": 17,
+      "predicted": 178,
+      "matched": 15,
+      "recall": 0.8824
+    },
+    {
+      "doc_id": 121,
+      "gold": 18,
+      "predicted": 330,
+      "matched": 17,
+      "recall": 0.9444
+    },
+    {
+      "doc_id": 122,
+      "gold": 13,
+      "predicted": 105,
+      "matched": 13,
+      "recall": 1.0
+    },
+    {
+      "doc_id": 123,
+      "gold": 13,
+      "predicted": 117,
+      "matched": 13,
+      "recall": 1.0
+    },
+    {
+      "doc_id": 125,
+      "gold": 12,
+      "predicted": 228,
+      "matched": 12,
+      "recall": 1.0
+    },
+    {
+      "doc_id": 126,
+      "gold": 12,
+      "predicted": 115,
+      "matched": 12,
+      "recall": 1.0
+    },
+    {
+      "doc_id": 127,
+      "gold": 12,
+      "predicted": 176,
+      "matched": 12,
+      "recall": 1.0
+    },
+    {
+      "doc_id": 129,
+      "gold": 12,
+      "predicted": 117,
+      "matched": 12,
+      "recall": 1.0
+    },
+    {
+      "doc_id": 130,
+      "gold": 12,
+      "predicted": 118,
+      "matched": 12,
+      "recall": 1.0
+    },
+    {
+      "doc_id": 131,
+      "gold": 12,
+      "predicted": 97,
+      "matched": 12,
+      "recall": 1.0
+    },
+    {
+      "doc_id": 132,
+      "gold": 12,
+      "predicted": 157,
+      "matched": 12,
+      "recall": 1.0
+    },
+    {
+      "doc_id": 133,
+      "gold": 12,
+      "predicted": 93,
+      "matched": 12,
+      "recall": 1.0
+    },
+    {
+      "doc_id": 134,
+      "gold": 12,
+      "predicted": 78,
+      "matched": 12,
+      "recall": 1.0
+    },
+    {
+      "doc_id": 135,
+      "gold": 12,
+      "predicted": 155,
+      "matched": 12,
+      "recall": 1.0
+    },
+    {
+      "doc_id": 136,
+      "gold": 12,
+      "predicted": 90,
+      "matched": 12,
+      "recall": 1.0
+    },
+    {
+      "doc_id": 137,
+      "gold": 11,
+      "predicted": 178,
+      "matched": 11,
+      "recall": 1.0
+    },
+    {
+      "doc_id": 138,
+      "gold": 12,
+      "predicted": 81,
+      "matched": 12,
+      "recall": 1.0
+    },
+    {
+      "doc_id": 139,
+      "gold": 8,
+      "predicted": 97,
+      "matched": 8,
+      "recall": 1.0
+    },
+    {
+      "doc_id": 140,
+      "gold": 7,
+      "predicted": 97,
+      "matched": 7,
+      "recall": 1.0
+    }
+  ],
+  "note": "未标注预测按未命中计，precision 为保守下界；recall 是主验收指标"
+}

@@ -9,6 +9,7 @@
     python scripts/build_evalset.py
 """
 import io
+import os
 import sys
 from pathlib import Path
 
@@ -16,6 +17,7 @@ import httpx
 
 BID = "http://127.0.0.1:8001"
 EVAL = "http://127.0.0.1:8003"
+EVAL_HEADERS = {"X-API-Key": os.environ["EVAL_API_KEY"]} if os.environ.get("EVAL_API_KEY") else {}
 
 # ---------- 标准答案（gold） ----------
 # 字段：content=PDF中原文行, nature, category, judge_type, judge_value, expected=期望判定
@@ -153,9 +155,9 @@ def main() -> int:
     ds = c.post(f"{EVAL}/datasets", json={"name": "招标要求抽取评测集-v2", "metric_type": "extract", "items": [
         {"item_no": i, "content": g["content"], "clause_nature": g["nature"], "category": g["category"]}
         for i, g in enumerate(GOLD, 1)
-    ]}).json()["data"]
-    ex = c.post(f"{EVAL}/eval/extract/run", json={"dataset_id": ds["id"], "predicted": predicted_payload}).json()["data"]["metrics"]
-    jd = c.post(f"{EVAL}/eval/judge/run", json={"records": judge_records}).json()["data"]["metrics"]
+    ]}, headers=EVAL_HEADERS).json()["data"]
+    ex = c.post(f"{EVAL}/eval/extract/run", json={"dataset_id": ds["id"], "predicted": predicted_payload}, headers=EVAL_HEADERS).json()["data"]["metrics"]
+    jd = c.post(f"{EVAL}/eval/judge/run", json={"records": judge_records}, headers=EVAL_HEADERS).json()["data"]["metrics"]
 
     print("\n========== 评测报告 ==========")
     print(f"[抽取评测] P={ex['precision']} R={ex['recall']} F1={ex['f1']} 条款性质准确率={ex['clause_nature_accuracy']}")

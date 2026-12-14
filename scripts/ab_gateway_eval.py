@@ -10,6 +10,7 @@
 """
 import argparse
 import json
+import os
 import sys
 import time
 from collections import Counter, defaultdict
@@ -23,6 +24,8 @@ from eval_model_compare_v4 import SYSTEM, _extract_verdict  # noqa: E402
 
 GATEWAY = "http://127.0.0.1:8004"
 EVAL = "http://127.0.0.1:8003"
+GATEWAY_HEADERS = {"X-API-Key": os.environ["GATEWAY_API_KEY"]} if os.environ.get("GATEWAY_API_KEY") else {}
+EVAL_HEADERS = {"X-API-Key": os.environ["EVAL_API_KEY"]} if os.environ.get("EVAL_API_KEY") else {}
 VERDICTS = ("pass", "partial", "fail", "insufficient")
 
 
@@ -36,6 +39,7 @@ def ask_scene(item: dict, scene: str, timeout: float) -> tuple[str | None, dict]
         r = httpx.post(
             f"{GATEWAY}/llm/chat",
             json={"messages": messages, "temperature": 0, "scene": scene},
+            headers=GATEWAY_HEADERS,
             timeout=timeout,
         )
         r.raise_for_status()
@@ -151,7 +155,7 @@ def main() -> int:
                     {"expected_verdict": it["expected"], "actual_verdict": p or "invalid"}
                     for it, p in zip(items, preds)
                 ]
-                m = c.post(f"{EVAL}/eval/judge/run", json={"records": records}).json()["data"]["metrics"]
+                m = c.post(f"{EVAL}/eval/judge/run", json={"records": records}, headers=EVAL_HEADERS).json()["data"]["metrics"]
                 print(f"[eval-platform] {res['tag']} 一致率 {m['agreement_rate']}（{m['agreed']}/{m['total']}）")
     except Exception as exc:  # noqa: BLE001
         print(f"评测中台提交失败（不影响本地报告）：{exc}")

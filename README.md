@@ -23,16 +23,16 @@
 | 模块 | 能力 | 主要实现 |
 |---|---|---|
 | F1 商机雷达 | 公告批量导入、AI 匹配评分、状态流转、投标日历 | `announcements` / `calendar` |
-| F2 项目快评 | 解析后自动输出门槛、风险等级与投标建议 | `bidding` 项目快评 |
+| F2 项目快评 | 门槛清单、风险等级与可解释的 AI 投/不投建议（建议投 / 谨慎 / 不建议） | `bidding` 项目快评 |
 | F3 文件解析 | PDF/Word 上传、章节树、切片入库、质量报告 | PyMuPDF / python-docx |
 | F4 要求抽取 | 六维要求结构化、★条款识别、冲突检测 | 规则 + LLM 双通道 |
 | F5 企业资料库 | 资质 / 业绩 / 财务 / 人员证书、到期预警、OCR | `company` |
-| F6 符合性自查 | LangGraph 并行核验、四分类判定、双侧证据、人工裁决 | `graph/check_pipeline.py` |
-| F7 评分测算 | 客观分规则引擎 + 主观分 LLM 预估、失分点清单 | `scoring` |
+| F6 符合性自查 | LangGraph 并行核验、四分类判定、双侧证据校验、人工裁决与签发 interrupt、版本化报告 | `graph/check_pipeline.py` |
+| F7 评分测算 | 客观分规则引擎（业绩/证书/人员/财务指标）+ 主观分 LLM 预估、失分点清单 | `scoring` |
 | F8 废标风险清单 | 形式要求自动生成检查项、人工确认单 | `checklist` |
 | F9 应答草稿 | 点对点应答、模板库、微调文风对比 | `drafts` |
 | F10 历史标书资产 | 资产入库、向量检索、中标率看板 | `assets` / Chroma |
-| F11 标书组装 | Word 组装、分页预览、版本对比、签发固化 | python-docx |
+| F11 标书组装 | Word 自动目录与章节编号、分页预览、版本对比、签发固化 | python-docx |
 | F12 法规知识库 | 法规导入、RAG 检索、合规问答与法条引用 | `laws` |
 | F13 竞对分析 | 中标记录、报价区间、竞争态势摘要 | `competitors` |
 | F14 Agent 助手 | 有界 ReAct（工具选择→调用→观察，≤3 轮）+ 意图路由兜底、链路可视化 | MCP + 工具注册表 |
@@ -193,10 +193,10 @@ POST /api/projects/{id}/drafts/generate-async  异步草稿
 ## 6. 测试
 
 ```powershell
-cd bid-app;        python -m pytest -q      # 116 项
-cd data-platform;  python -m pytest -q
-cd eval-platform;  python -m pytest -q
-cd model-gateway;  python -m pytest -q
+cd bid-app;        python -m pytest -q      # 121 项
+cd data-platform;  python -m pytest -q      # 17 项
+cd eval-platform;  python -m pytest -q      # 18 项
+cd model-gateway;  python -m pytest -q      # 15 项
 cd web;            npm run build
 ```
 
@@ -232,7 +232,7 @@ docker compose up -d --scale bid-worker=3    # 按需扩容 worker
 
 ## 8. 数据库迁移
 
-首版迁移为 `migrations/versions/463ff182aeb6_initial_schema.py`（39 张业务表），服务启动时自动 `upgrade head`；已有旧库会自动 `stamp head` 建立基线。
+首版迁移为 `migrations/versions/463ff182aeb6_initial_schema.py`（39 张业务表），后续迁移按序叠加（如 `8f2c1a7d9b44` 增加自查报告与引用校验字段）；服务启动时自动 `upgrade head`；已有旧库会自动 `stamp head` 建立基线。
 
 ```powershell
 cd bid-app
@@ -253,6 +253,8 @@ alembic downgrade -1
 | `CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | 逗号分隔，生产禁止 `*` |
 | `LLM_API_KEY` | 空 | 为空时走规则引擎 |
 | `LLM_GATEWAY_URL` | `http://127.0.0.1:8004/llm/chat` | 模型网关地址 |
+| `GATEWAY_API_KEY` | 空 | model-gateway 服务级鉴权；非空时业务接口需 `X-API-Key`（bid-app 自动携带） |
+| `EVAL_API_KEY` | 空 | eval-platform 服务级鉴权；非空时业务接口需 `X-API-Key` |
 | `CHROMA_URL` / `CHROMA_PATH` | 空 / `./chroma_data` | 向量库 HTTP 或本地目录 |
 | `EMBEDDING_MODEL` | `BAAI/bge-small-zh-v1.5` | 为空时使用 HashEmbedding |
 | `RERANK_MODEL` | 空 | 可选 CrossEncoder 重排（如 `BAAI/bge-reranker-base`） |

@@ -190,3 +190,12 @@ def test_run_score_benchmark():
 def test_run_unknown_benchmark_returns_404():
     resp = client.post("/eval/benchmarks/not-exist/run")
     assert resp.status_code == 404
+
+def test_api_key_guard(monkeypatch):
+    """配置 EVAL_API_KEY 后业务接口需 X-API-Key，健康检查免鉴权。"""
+    from app import main as main_mod
+
+    monkeypatch.setattr(main_mod.settings, "EVAL_API_KEY", "secret-key")
+    assert client.get("/health").status_code == 200
+    assert client.get("/datasets").status_code == 401
+    assert client.get("/datasets", headers={"X-API-Key": "secret-key"}).status_code == 200

@@ -29,9 +29,12 @@ from app.models.bidding import (
     AwardRecord,
     BidDocVersion,
     BidDraft,
+    CheckReport,
     CheckResult,
     CompanyCert,
     CompanyPerformance,
+    CompanyProfile,
+    CompanyStaffCert,
     LawDoc,
     PrecheckConfirm,
     PrecheckItem,
@@ -73,6 +76,7 @@ def _llm_chat(prompt: str, timeout: float = 60.0, scene: str = "default") -> str
         resp = httpx.post(
             settings.LLM_GATEWAY_URL,
             json={"messages": [{"role": "user", "content": prompt}], "scene": scene},
+            headers={"X-API-Key": settings.GATEWAY_API_KEY} if settings.GATEWAY_API_KEY else None,
             timeout=timeout,
         )
         resp.raise_for_status()
@@ -623,6 +627,12 @@ def _match_cert(req_content: str, certs: list[CompanyCert]) -> CompanyCert | Non
     today = date.today()
     for cert in certs:
         valid_until = _attr(cert, "valid_until")
+        if isinstance(valid_until, str):
+            # LangGraph state 中的证书是可序列化 dict，日期为 ISO 字符串
+            try:
+                valid_until = date.fromisoformat(valid_until[:10]) if valid_until else None
+            except ValueError:
+                valid_until = None
         if valid_until and valid_until < today:
             continue
         name = _attr(cert, "cert_name") or ""
@@ -661,7 +671,7 @@ def _risk_for_star_count(star_count: int, rules: dict | None) -> tuple[str, str,
 
 @router.get("/projects/{project_id}/quick-review", response_model=ApiResponse)
 def quick_review(project_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    _get_project(db, project_id)
+    project = _get_project(db, project_id)
     requirements = db.query(RequirementItem).filter(RequirementItem.project_id == project_id).all()
     certs = db.query(CompanyCert).all()
     cat_counts = Counter(r.category for r in requirements)
@@ -684,15 +694,50 @@ def quick_review(project_id: int, user: User = Depends(get_current_user), db: Se
         suggestions.append(f"业绩类要求 {cat_counts['performance']} 项，请核对业绩库数量与合同金额是否达标。")
     suggestions.append("建议先执行符合性自查（check/run），再处理未通过项。")
 
+    # AI 投/不投建议：基于风险等级与资质缺口，给出可解释结论
+    qual_total = cat_counts.get("qualification", 0)
+    gap_ratio = (len(unmatched) / qual_total) if qual_total else 0.0
+    if not requirements:
+        advice_key, advice_label, advice_reason = "caution", "谨慎", "尚未抽取到可核验要求，无法判断门槛，请先解析招标文件"
+    elif risk_key == "high" and gap_ratio >= 0.5:
+        advice_key, advice_label = "avoid", "不建议"
+        advice_reason = f"实质性条款 {star_count} 项且资质缺口 {len(unmatched)}/{qual_total}，废标风险高，建议联合体或放弃"
+    elif risk_key == "high" or gap_ratio > 0 or len(unmatched) > 0:
+        advice_key, advice_label = "caution", "谨慎"
+        reasons = []
+        if risk_key == "high":
+            reasons.append(f"含 {star_count} 项实质性条款")
+        if unmatched:
+            reasons.append(f"{len(unmatched)} 项资质要求未匹配到证书")
+        advice_reason = "；".join(reasons) + "，补齐材料或澄清后再决定"
+    else:
+        advice_key, advice_label, advice_reason = "recommend", "建议投", "未发现实质性条款与资质缺口，可按正常流程推进"
+
+    core_thresholds = [
+        {"category": r.category, "content": r.content[:120], "clause_nature": r.clause_nature}
+        for r in requirements
+        if r.category in ("qualification", "performance", "finance")
+    ][:20]
+
     return ApiResponse(
         data={
+            "project_brief": {
+                "name": project.name,
+                "tenderer": project.tenderer,
+                "region": project.region,
+                "industry": project.industry,
+                "budget": project.budget,
+                "submit_deadline": project.submit_deadline.isoformat() if project.submit_deadline else None,
+            },
             "total_requirements": len(requirements),
             "star_count": star_count,
             "category_counts": dict(cat_counts),
+            "core_thresholds": core_thresholds,
             "company_match": {"matched": matched, "unmatched": unmatched},
             "risk_level": risk_level,
             "risk_key": risk_key,
             "risk_label": risk_label,
+            "ai_advice": {"key": advice_key, "label": advice_label, "reason": advice_reason},
             "suggestion": " ".join(suggestions),
         }
     )
@@ -1003,6 +1048,7 @@ def _llm_check_verdicts(
 
 class CheckRunBody(BaseModel):
     require_confirmation: bool = False
+    require_signoff: bool = False
 
 
 @router.post("/projects/{project_id}/check/run", response_model=ApiResponse)
@@ -1018,17 +1064,32 @@ def run_check(
         raise HTTPException(status_code=400, detail="该项目尚无抽取的要求，请先上传并解析招标文件")
 
     require_confirmation = bool(body and body.require_confirmation)
+    require_signoff = bool(body and body.require_signoff)
     try:
         from app.graph.check_pipeline import build_check_graph, create_check_thread
 
         graph = build_check_graph(db, user.id)
         result = graph.invoke(
-            {"project_id": project_id, "user_id": user.id, "require_confirmation": require_confirmation},
+            {
+                "project_id": project_id,
+                "user_id": user.id,
+                "require_confirmation": require_confirmation,
+                "require_signoff": require_signoff,
+            },
             config={"configurable": {"thread_id": create_check_thread(project_id)}},
         )
         if result.get("__interrupt__"):
-            pending = result["__interrupt__"][0].value["pending_items"]
-            return ApiResponse(data={"interrupted": True, "mode": result.get("mode", "rules"), "pending_items": pending})
+            payload = result["__interrupt__"][0].value or {}
+            if payload.get("pending_items"):
+                return ApiResponse(
+                    data={
+                        "interrupted": True,
+                        "stage": "confirm",
+                        "mode": result.get("mode", "rules"),
+                        "pending_items": payload["pending_items"],
+                    }
+                )
+            return ApiResponse(data={"interrupted": True, "stage": "signoff", **payload})
         summary = result["summary"]
         _notify_check_done(db, project_id, user.id, summary)
         return ApiResponse(data={**summary, "mode": result.get("mode", "rules")})
@@ -1149,7 +1210,7 @@ def _run_check_sync(project_id: int, user: User, db: Session):
 
 
 class CheckResumeBody(BaseModel):
-    decisions: dict[str, dict]
+    decisions: dict = Field(default_factory=dict)
 
 
 @router.post("/projects/{project_id}/check/resume", response_model=ApiResponse)
@@ -1159,7 +1220,7 @@ def resume_check(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """人工裁决后恢复被 interrupt 的自查图：decisions = {requirement_id: {verdict, reason}}。"""
+    """人工裁决/签发后恢复被 interrupt 的自查图：decisions = {requirement_id: {verdict, reason}} 或 {"action":"sign"}。"""
     from langgraph.types import Command
 
     from app.graph.check_pipeline import build_check_graph, get_thread
@@ -1169,8 +1230,22 @@ def resume_check(
         Command(resume=body.decisions),
         config={"configurable": {"thread_id": get_thread(project_id)}},
     )
-    _notify_check_done(db, project_id, user.id, result["summary"])
-    return ApiResponse(data={**result["summary"], "mode": result.get("mode", "rules"), "resumed": True})
+    if result.get("__interrupt__"):
+        payload = result["__interrupt__"][0].value or {}
+        if payload.get("pending_items"):
+            return ApiResponse(data={"interrupted": True, "stage": "confirm", "pending_items": payload["pending_items"]})
+        return ApiResponse(data={"interrupted": True, "stage": "signoff", **payload})
+    if result.get("summary"):
+        _notify_check_done(db, project_id, user.id, result["summary"])
+    return ApiResponse(
+        data={
+            **(result.get("summary") or {}),
+            "mode": result.get("mode", "rules"),
+            "resumed": True,
+            "signed": bool(result.get("signed")),
+            "report_version": result.get("report_version"),
+        }
+    )
 
 
 LAW_CATEGORY_KEYWORDS = {
@@ -1185,8 +1260,38 @@ LAW_CATEGORY_KEYWORDS = {
 }
 
 
+_LAW_RAG_CACHE: dict[str, str] = {}
+
+
+def _rag_law_text(category: str, content: str) -> str:
+    """法规库语义检索（失败或无命中返回空串，回退关键词匹配）。"""
+    key = f"{category}|{(content or '')[:40]}"
+    if key in _LAW_RAG_CACHE:
+        return _LAW_RAG_CACHE[key]
+    text = ""
+    try:
+        from app.rag import query as rag_query
+
+        hits = rag_query("law", content or category, n=1, min_similarity=0.25)
+        if hits:
+            hit = hits[0]
+            meta = hit.get("metadata") or {}
+            name = str(meta.get("law_name") or "").strip()
+            article = str(meta.get("article_no") or "").strip()
+            body = str(hit.get("document") or "").strip()
+            if body:
+                text = f"{name}{article}：{body[:120]}"
+    except Exception:  # noqa: BLE001 RAG 不可用时静默回退
+        text = ""
+    _LAW_RAG_CACHE[key] = text
+    return text
+
+
 def _select_law_text(laws: list[dict], category: str, content: str) -> str:
-    """按类别关键词与条款内容为单条要求匹配最相关法规（关键词打分，确定性）。"""
+    """为单条要求匹配最相关法规：优先法规 RAG 检索，失败回退关键词打分。"""
+    rag_text = _rag_law_text(category, content)
+    if rag_text:
+        return rag_text
     if not laws:
         return ""
     words = list(LAW_CATEGORY_KEYWORDS.get(category, []))
@@ -1245,17 +1350,56 @@ def check_report(project_id: int, user: User = Depends(get_current_user), db: Se
                 "source_page": req.source_page if req else None,
             }
         )
-    # 法条引用：逐条按类别与条款内容匹配法规，避免所有条目共用同一条
+    # 法条引用：优先用落库结果，老数据按类别与条款内容重新匹配
     law_cache: dict[tuple[str, str], str] = {}
+    row_map = {r.id: r for r in results}
     first_citation = ""
+    cited = bilateral = 0
     for item in items:
         key = (item["category"], (item["tender_quote"] or "")[:20])
         if key not in law_cache:
             law_cache[key] = _pick_law(db, item["category"], item["tender_quote"] or "")
-        item["law_citation"] = law_cache[key]
+        row = row_map.get(item["id"])
+        item["law_citation"] = (row.law_citation if row and row.law_citation else law_cache[key])
+        item["citation_ok"] = bool(row.citation_ok) if row else False
+        if item["law_citation"]:
+            cited += 1
+        if item["citation_ok"]:
+            bilateral += 1
         if not first_citation and item["law_citation"]:
             first_citation = item["law_citation"]
-    return ApiResponse(data={"summary": summary, "law_citation": first_citation, "items": items})
+    total = len(items)
+    report = (
+        db.query(CheckReport)
+        .filter(CheckReport.project_id == project_id)
+        .order_by(CheckReport.version.desc())
+        .first()
+    )
+    return ApiResponse(
+        data={
+            "summary": summary,
+            "law_citation": first_citation,
+            "citation_stats": {
+                "total": total,
+                "law_cited": cited,
+                "law_rate": round(cited / total, 4) if total else 0.0,
+                "bilateral_ok": bilateral,
+                "bilateral_rate": round(bilateral / total, 4) if total else 0.0,
+            },
+            "signed": (
+                {
+                    "version": report.version,
+                    "signed_by": report.signed_by,
+                    "signed_at": report.signed_at.isoformat() if report.signed_at else None,
+                    "model_name": report.model_name,
+                    "note": report.note,
+                }
+                if report
+                else None
+            ),
+            "items": items,
+        }
+    )
 
 
 class CheckResultPatch(BaseModel):
@@ -1278,6 +1422,68 @@ def patch_check_result(
     db.commit()
     write_audit(db, user, "update", "check_result", f"人工裁决检查结果 {result_id} -> {body.verdict}")
     return ApiResponse(data={"id": result.id, "verdict": result.verdict, "human_confirmed": True})
+
+
+class CheckSignIn(BaseModel):
+    note: str = Field(default="", max_length=255)
+
+
+@router.post("/projects/{project_id}/check/sign", response_model=ApiResponse)
+def sign_check_report(
+    project_id: int,
+    body: CheckSignIn | None = None,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """人工确认签发自查报告（PRD F6）：固化逐条结论、引用与模型标识。"""
+    _get_project(db, project_id)
+    rows = db.query(CheckResult).filter(CheckResult.project_id == project_id).order_by(CheckResult.id).all()
+    if not rows:
+        raise HTTPException(status_code=400, detail="暂无自查结果，请先运行 check/run")
+    summary = {"total": 0, "pass": 0, "partial": 0, "fail": 0, "insufficient": 0}
+    for r in rows:
+        summary["total"] += 1
+        summary[r.verdict] = summary.get(r.verdict, 0) + 1
+    latest = (
+        db.query(CheckReport)
+        .filter(CheckReport.project_id == project_id)
+        .order_by(CheckReport.version.desc())
+        .first()
+    )
+    version = (latest.version + 1) if latest else 1
+    report = CheckReport(
+        project_id=project_id,
+        version=version,
+        signed_by=user.username,
+        model_name="gateway" if settings.LLM_API_KEY else "rules",
+        summary_json=json.dumps(summary, ensure_ascii=False),
+        results_json=json.dumps(
+            [
+                {
+                    "requirement_id": r.requirement_id,
+                    "verdict": r.verdict,
+                    "judge_path": r.judge_path,
+                    "law_citation": r.law_citation,
+                    "citation_ok": bool(r.citation_ok),
+                }
+                for r in rows
+            ],
+            ensure_ascii=False,
+        ),
+        note=(body.note if body else "")[:255],
+    )
+    db.add(report)
+    db.commit()
+    write_audit(db, user, "sign", "check_report", f"项目 {project_id} 签发自查报告 v{version}")
+    return ApiResponse(
+        data={
+            "id": report.id,
+            "version": version,
+            "signed_by": report.signed_by,
+            "model_name": report.model_name,
+            "summary": summary,
+        }
+    )
 
 
 # ---------- 6. 评分测算 ----------
@@ -1367,23 +1573,98 @@ def _estimate_subjective(item: ScoreItem, db: Session) -> tuple[float, float, st
     return round(ratio * 0.85, 2), ratio, f"规则预估（RAG）：{note}"
 
 
-def _calc_score_item(item: ScoreItem, cert_count: int, perf_count: int) -> tuple[float, float, str]:
-    """客观评分项计分，返回 (得分, 失分, 说明)。"""
+def _parse_amount_wan(text: str | None) -> float:
+    """把“5000万元 / 1.2亿元 / 5000000元”等表述统一换算为万元。"""
+    if not text:
+        return 0.0
+    cleaned = str(text).replace(",", "").replace("，", "").replace(" ", "")
+    match = re.search(r"(\d+(?:\.\d+)?)\s*(亿元|亿|万元|万|元)?", cleaned)
+    if not match:
+        return 0.0
+    value = float(match.group(1))
+    unit = match.group(2) or ""
+    if unit in ("亿元", "亿"):
+        return value * 10000
+    if unit in ("万元", "万"):
+        return value
+    if unit == "元":
+        return value / 10000
+    return value
+
+
+CERT_LEVEL_RANK = {level: idx for idx, level in enumerate(CERT_LEVELS)}
+
+
+def _score_context(db: Session) -> dict:
+    """评分测算所需的企业资料上下文（证书/业绩/财务/人员）。"""
+    certs = db.query(CompanyCert).all()
+    performances = db.query(CompanyPerformance).all()
+    profile = db.query(CompanyProfile).order_by(CompanyProfile.id).first()
+    today = date.today()
+    valid_levels = [
+        c.cert_level for c in certs if not c.valid_until or c.valid_until >= today
+    ]
+    return {
+        "cert_count": len(certs),
+        "perf_count": len(performances),
+        "staff_cert_count": db.query(CompanyStaffCert).count(),
+        "cert_levels": valid_levels,
+        "perf_amounts": [_parse_amount_wan(p.contract_amount) for p in performances],
+        "registered_capital": _parse_amount_wan(profile.registered_capital if profile else ""),
+        "revenue": _parse_amount_wan(profile.revenue_last_year if profile else ""),
+        "total_assets": _parse_amount_wan(profile.total_assets if profile else ""),
+    }
+
+
+def _calc_score_item(item: ScoreItem, ctx: dict) -> tuple[float, float, str]:
+    """客观评分项计分，返回 (得分, 失分, 说明)。支持数量、金额、资质等级与财务阈值。"""
     try:
         rule = json.loads(item.rule_json or "{}")
     except json.JSONDecodeError:
         rule = {}
     metric = rule.get("metric", "")
-    if item.score_type == "objective" and metric == "performance_count":
+    if item.score_type != "objective":
+        return 0.0, item.max_score, "非客观评分项"
+
+    if metric == "performance_count":
         threshold = float(rule.get("threshold", 1))
-        got = item.max_score if perf_count >= threshold else round(item.max_score * perf_count / threshold, 2)
-        note = f"业绩数量 {perf_count} / 阈值 {threshold:g}"
-        return got, round(item.max_score - got, 2), note
-    if item.score_type == "objective" and metric == "cert_count":
+        got = item.max_score if ctx["perf_count"] >= threshold else round(item.max_score * ctx["perf_count"] / threshold, 2)
+        return got, round(item.max_score - got, 2), f"业绩数量 {ctx['perf_count']} / 阈值 {threshold:g}"
+    if metric == "cert_count":
         threshold = float(rule.get("threshold", 1))
-        got = item.max_score if cert_count >= threshold else round(item.max_score * cert_count / threshold, 2)
-        note = f"证书数量 {cert_count} / 阈值 {threshold:g}"
-        return got, round(item.max_score - got, 2), note
+        got = item.max_score if ctx["cert_count"] >= threshold else round(item.max_score * ctx["cert_count"] / threshold, 2)
+        return got, round(item.max_score - got, 2), f"证书数量 {ctx['cert_count']} / 阈值 {threshold:g}"
+    if metric == "staff_cert_count":
+        threshold = float(rule.get("threshold", 1))
+        got = item.max_score if ctx["staff_cert_count"] >= threshold else round(item.max_score * ctx["staff_cert_count"] / threshold, 2)
+        return got, round(item.max_score - got, 2), f"人员证书 {ctx['staff_cert_count']} / 阈值 {threshold:g}"
+    if metric == "cert_level":
+        required = str(rule.get("min_level") or "")
+        required_rank = CERT_LEVEL_RANK.get(required)
+        best_rank = min(
+            (CERT_LEVEL_RANK[lv] for lv in ctx["cert_levels"] if lv in CERT_LEVEL_RANK),
+            default=None,
+        )
+        ok = best_rank is not None and (required_rank is None or best_rank <= required_rank)
+        got = item.max_score if ok else 0.0
+        return got, round(item.max_score - got, 2), f"现有最高资质等级 {ctx['cert_levels'] or '未登记'} / 要求 {required or '未指定'}"
+    if metric in ("performance_amount", "registered_capital", "revenue", "total_assets"):
+        threshold = float(rule.get("threshold_wan", rule.get("threshold", 0)))
+        actual = (
+            sum(ctx["perf_amounts"])
+            if metric == "performance_amount"
+            else ctx[metric]
+        )
+        got = item.max_score if threshold and actual >= threshold else (
+            round(item.max_score * actual / threshold, 2) if threshold else 0.0
+        )
+        label = {
+            "performance_amount": "业绩合同总额",
+            "registered_capital": "注册资本",
+            "revenue": "上年营业收入",
+            "total_assets": "总资产",
+        }[metric]
+        return got, round(item.max_score - got, 2), f"{label} {actual:g} 万 / 阈值 {threshold:g} 万"
     return 0.0, item.max_score, f"客观规则 metric={metric or '缺失'} 暂不支持，按0分计，请人工核算"
 
 
@@ -1392,8 +1673,15 @@ SCORE_EXTRACT_PROMPT = """你是评标办法结构化专家。从招标文件文
 
 规则：
 1. max_score 为该项满分，数字；
-2. 能程序化计算的（业绩数量、证书数量）标 objective，rule_json 用：
-   {{"metric":"performance_count","threshold":3}} 或 {{"metric":"cert_count","threshold":2}}
+2. 能程序化计算的标 objective，rule_json 用以下之一：
+   - 业绩数量：{{"metric":"performance_count","threshold":3}}
+   - 证书数量：{{"metric":"cert_count","threshold":2}}
+   - 人员证书数量：{{"metric":"staff_cert_count","threshold":3}}
+   - 资质等级：{{"metric":"cert_level","min_level":"一级"}}
+   - 业绩合同总额（万元）：{{"metric":"performance_amount","threshold_wan":1000}}
+   - 注册资本（万元）：{{"metric":"registered_capital","threshold_wan":500}}
+   - 上年营收（万元）：{{"metric":"revenue","threshold_wan":2000}}
+   - 总资产（万元）：{{"metric":"total_assets","threshold_wan":1000}}
 3. 其余标 subjective，score_type_extra 写评分标准原文（80字内）；
 4. 只抽评分项，不抽资格要求；没有则返回 {{"model_name":"","items":[]}}。
 
@@ -1518,8 +1806,7 @@ def score_calc(project_id: int, user: User = Depends(get_current_user), db: Sess
     model = db.query(ScoreModel).filter(ScoreModel.project_id == project_id).first()
     if model is None:
         raise HTTPException(status_code=400, detail="请先保存评分模型（PUT score-model）")
-    cert_count = db.query(CompanyCert).count()
-    perf_count = db.query(CompanyPerformance).count()
+    ctx = _score_context(db)
 
     detail, lost_points = [], []
     total_got, total_min, total_max = 0.0, 0.0, 0.0
@@ -1551,7 +1838,7 @@ def score_calc(project_id: int, user: User = Depends(get_current_user), db: Sess
                     }
                 )
             continue
-        got, lost, note = _calc_score_item(item, cert_count, perf_count)
+        got, lost, note = _calc_score_item(item, ctx)
         total_got += got
         total_min += got
         total_max += item.max_score
@@ -2267,35 +2554,72 @@ def drafts_compare(
 
 
 def _assemble_sections(project: TenderProject, drafts: list[BidDraft], db: Session) -> list[dict]:
-    """组装标书章节：投标函 / 资质证明 / 技术应答（逐条点对点）。"""
+    """按投标文件常用格式组装章节：投标函 / 资格证明 / 商务应答 / 技术应答 / 报价文件。
+
+    每个章节带章节号，供预览目录与 Word 自动目录使用。
+    """
     certs = db.query(CompanyCert).all()
+    staff_certs = db.query(CompanyStaffCert).all()
     reqs = _requirement_map(db, drafts)
-    tech = []
+    business, tech = [], []
     for d in drafts:
         req = reqs.get(d.requirement_id) if d.requirement_id else None
         prefix = f"{req.item_no} " if req else ""
-        tech.append(f"{prefix}{d.content}")
+        paragraph = f"{prefix}{d.content}"
+        if req and req.category in ("performance", "finance", "formal", "qualification"):
+            business.append(paragraph)
+        else:
+            tech.append(paragraph)
+    cert_lines = [f"{c.cert_name}（{c.cert_level or '等级见证书'}，有效期至 {c.valid_until or '见证书'}）" for c in certs]
+    cert_lines += [f"人员证书：{s.staff_name} {s.cert_name}（{s.valid_until or '有效期见证书'}）" for s in staff_certs]
     return [
         {
+            "no": 1,
             "title": "投标函",
-            "paragraphs": [f"致招标人：我方已仔细研读《{project.name}》招标文件全部内容，自愿参加本项目投标，并完全接受招标文件的各项要求。"],
+            "paragraphs": [
+                f"致招标人：我方已仔细研读《{project.name}》招标文件全部内容，自愿参加本项目投标，并完全接受招标文件的各项要求。"
+            ],
         },
         {
-            "title": "资质证明",
-            "paragraphs": [f"{c.cert_name}（{c.cert_level or '等级见证书'}）" for c in certs] or ["（详见附件资质证书复印件）"],
+            "no": 2,
+            "title": "资格证明文件",
+            "paragraphs": cert_lines or ["（详见附件资质证书、人员证书复印件）"],
         },
-        {"title": "技术应答", "paragraphs": tech or ["（技术应答详见技术标部分）"]},
+        {
+            "no": 3,
+            "title": "商务应答",
+            "paragraphs": business or ["（商务条款逐条响应详见商务偏离表）"],
+        },
+        {
+            "no": 4,
+            "title": "技术应答",
+            "paragraphs": tech or ["（技术应答详见技术标部分）"],
+        },
+        {
+            "no": 5,
+            "title": "报价文件",
+            "paragraphs": ["（报价表、开标一览表及分项报价详见报价文件，大小写金额须一致）"],
+        },
     ]
 
 
 def _docx_response(project: TenderProject, sections: list[dict], suffix: str = ""):
     from docx import Document
+    from docx.enum.text import WD_BREAK
 
     document = Document()
     document.add_heading(f"{project.name} 投标文件", level=0)
     document.add_paragraph(f"招标编号：{project.tender_no or '—'}    招标人：{project.tenderer or '—'}")
+
+    # 自动目录：先写目录页，正文使用“第X章”标题，便于 Word 导航与打印
+    document.add_heading("目录", level=1)
     for section in sections:
-        document.add_heading(section["title"], level=1)
+        document.add_paragraph(f"第{section.get('no', '')}章  {section['title']}")
+    document.add_paragraph().add_run().add_break(WD_BREAK.PAGE)
+
+    for section in sections:
+        heading = f"第{section.get('no', '')}章 {section['title']}" if section.get("no") else section["title"]
+        document.add_heading(heading, level=1)
         for paragraph in section.get("paragraphs") or []:
             document.add_paragraph(paragraph)
     buf = io.BytesIO()
@@ -2402,6 +2726,10 @@ def preview_bid_doc(
                 "draft_version": row.draft_version,
                 "note": row.note,
                 "pages": len(sections),
+                "toc": [
+                    {"no": sec.get("no", idx), "title": sec.get("title", "")}
+                    for idx, sec in enumerate(sections, 1)
+                ],
                 "sections": sections,
             }
         )
@@ -2414,6 +2742,10 @@ def preview_bid_doc(
             "mode": "draft",
             "version": max(d.version for d in drafts),
             "pages": len(sections),
+            "toc": [
+                {"no": sec.get("no", idx), "title": sec.get("title", "")}
+                for idx, sec in enumerate(sections, 1)
+            ],
             "sections": sections,
         }
     )

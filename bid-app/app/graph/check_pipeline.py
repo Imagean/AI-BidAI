@@ -11,6 +11,7 @@
 
 checkpoint 采用模块级 MemorySaver（单进程内存），thread_id = check-{project_id}。
 """
+import json
 import operator
 from typing import Annotated, TypedDict
 
@@ -48,6 +49,7 @@ class CheckState(TypedDict, total=False):
     project_id: int
     user_id: int
     require_confirmation: bool
+    require_signoff: bool
     requirements: list[dict]
     certs: list[dict]
     performances: list[dict]
@@ -60,6 +62,8 @@ class CheckState(TypedDict, total=False):
     mode: str
     summary: dict
     interrupted: bool
+    signed: bool
+    report_version: int
     tender_text: str  # 招标原文全文（引用回查语料）
     company_corpus: list[str]  # 企业材料文本（证据定位语料）
 
@@ -289,6 +293,7 @@ def build_check_graph(db, user_id: int):
         summary = {"total": 0, "pass": 0, "partial": 0, "fail": 0, "insufficient": 0}
         user = db.get(User, state["user_id"])
         for r in results:
+            verify = r.get("verify") or {}
             db.add(
                 CheckResult(
                     project_id=state["project_id"],
@@ -298,6 +303,8 @@ def build_check_graph(db, user_id: int):
                     reason=r["reason"],
                     tender_quote=r["tender_quote"],
                     company_evidence=r["company_evidence"],
+                    law_citation=r.get("law_citation", ""),
+                    citation_ok=verify.get("tender") == "ok" and verify.get("company") in ("ok", "n/a"),
                 )
             )
             summary["total"] += 1
@@ -310,19 +317,78 @@ def build_check_graph(db, user_id: int):
         progress.finish(state["project_id"], summary)
         return {"summary": summary}
 
+    def signoff(state: CheckState) -> dict:
+        """报告签发节点：require_signoff 时 interrupt，人工确认后固化报告快照。"""
+        if not state.get("require_signoff"):
+            return {"signed": False}
+        progress.set_stage(state["project_id"], "sign", "waiting_human")
+        decision = interrupt(
+            {
+                "stage": "signoff",
+                "message": "自查报告已生成，请确认后签发",
+                "summary": state.get("summary", {}),
+            }
+        )
+        if not decision or decision.get("action") != "sign":
+            return {"signed": False}
+        from app.models.bidding import CheckReport, CheckResult
+
+        rows = (
+            db.query(CheckResult)
+            .filter(CheckResult.project_id == state["project_id"])
+            .order_by(CheckResult.id)
+            .all()
+        )
+        latest = (
+            db.query(CheckReport)
+            .filter(CheckReport.project_id == state["project_id"])
+            .order_by(CheckReport.version.desc())
+            .first()
+        )
+        version = (latest.version + 1) if latest else 1
+        user = db.get(User, state["user_id"])
+        db.add(
+            CheckReport(
+                project_id=state["project_id"],
+                version=version,
+                signed_by=decision.get("signed_by") or (user.username if user else ""),
+                model_name="gateway" if settings.LLM_API_KEY else "rules",
+                summary_json=json.dumps(state.get("summary", {}), ensure_ascii=False),
+                results_json=json.dumps(
+                    [
+                        {
+                            "requirement_id": r.requirement_id,
+                            "verdict": r.verdict,
+                            "judge_path": r.judge_path,
+                            "law_citation": r.law_citation,
+                            "citation_ok": bool(r.citation_ok),
+                        }
+                        for r in rows
+                    ],
+                    ensure_ascii=False,
+                ),
+                note=str(decision.get("note") or "")[:255],
+            )
+        )
+        db.commit()
+        write_audit(db, user, "sign", "check_report", f"项目 {state['project_id']} 签发自查报告 v{version}")
+        return {"signed": True, "report_version": version}
+
     g.add_node("prepare", prepare)
     g.add_node("llm_batch", llm_batch)
     g.add_node("judge", judge)
     g.add_node("confirm", confirm)
     g.add_node("verify", verify)
     g.add_node("persist", persist)
+    g.add_node("signoff", signoff)
     g.set_entry_point("prepare")
     g.add_edge("prepare", "llm_batch")
     g.add_conditional_edges("llm_batch", fanout, ["judge"])
     g.add_edge("judge", "confirm")
     g.add_edge("confirm", "verify")
     g.add_edge("verify", "persist")
-    g.add_edge("persist", END)
+    g.add_edge("persist", "signoff")
+    g.add_edge("signoff", END)
     return g.compile(checkpointer=checkpointer)
 
 

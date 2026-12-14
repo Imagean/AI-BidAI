@@ -16,6 +16,8 @@ class Settings(BaseSettings):
     LOCAL_LLM_BASE_URL: str = "http://127.0.0.1:8005/v1"
     LOCAL_LLM_MODEL: str = "qwen2.5-7b-bidstyle"
     LOCAL_LLM_API_KEY: str = "local"
+    # 服务级鉴权：非空时要求请求头 X-API-Key 匹配（/health 豁免）
+    GATEWAY_API_KEY: str = ""
     DATABASE_URL: str = "sqlite:///./gateway.db"
     # 成本核算（元/千 token），默认按 DeepSeek 公开价：输入 2 元/百万、输出 8 元/百万
     LLM_PRICE_INPUT_PER_1K: float = 0.002

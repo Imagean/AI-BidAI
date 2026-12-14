@@ -7,7 +7,8 @@ import math
 import time
 
 import httpx
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import case, func
 
@@ -19,6 +20,15 @@ settings = get_settings()
 init_db()
 
 app = FastAPI(title="智标 BidAI - 模型网关", version="0.3.0")
+
+
+@app.middleware("http")
+async def api_key_guard(request: Request, call_next):
+    """服务级鉴权：配置 GATEWAY_API_KEY 后，除健康检查外均需 X-API-Key。"""
+    if settings.GATEWAY_API_KEY and request.url.path not in ("/health", "/docs", "/openapi.json", "/redoc"):
+        if request.headers.get("X-API-Key") != settings.GATEWAY_API_KEY:
+            return JSONResponse({"code": 401, "message": "unauthorized", "data": None}, status_code=401)
+    return await call_next(request)
 
 EMBED_DIM = 16
 TRUNCATE_MARK_LEN = 255  # 日志 error 字段上限

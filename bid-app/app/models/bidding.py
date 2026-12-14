@@ -88,8 +88,25 @@ class CheckResult(Base):
     tender_quote: Mapped[str] = mapped_column(Text, default="")  # 招标文件原文引用
     company_evidence: Mapped[str] = mapped_column(Text, default="")  # 企业资料证据
     law_citation: Mapped[str] = mapped_column(Text, default="")  # 法规依据
+    citation_ok: Mapped[bool] = mapped_column(default=False)  # 双侧引用校验是否通过
     human_confirmed: Mapped[bool] = mapped_column(default=False, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class CheckReport(Base):
+    """符合性自查报告签发记录（PRD F6：报告人工确认签发）。"""
+
+    __tablename__ = "check_report"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    project_id: Mapped[int] = mapped_column(ForeignKey("tender_project.id", ondelete="CASCADE"), index=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    signed_by: Mapped[str] = mapped_column(String(64), default="")
+    model_name: Mapped[str] = mapped_column(String(128), default="")  # 生成模型标识
+    summary_json: Mapped[str] = mapped_column(Text, default="{}")
+    results_json: Mapped[str] = mapped_column(Text, default="[]")
+    note: Mapped[str] = mapped_column(String(255), default="")
+    signed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
 class ScoreModel(Base):

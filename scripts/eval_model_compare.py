@@ -11,12 +11,15 @@
 """
 import argparse
 import json
+import os
 import sys
 
 import httpx
 
 GATEWAY = "http://127.0.0.1:8004"
 EVAL = "http://127.0.0.1:8003"
+GATEWAY_HEADERS = {"X-API-Key": os.environ["GATEWAY_API_KEY"]} if os.environ.get("GATEWAY_API_KEY") else {}
+EVAL_HEADERS = {"X-API-Key": os.environ["EVAL_API_KEY"]} if os.environ.get("EVAL_API_KEY") else {}
 OLLAMA = "http://127.0.0.1:11434/v1"
 FT_MODEL = "qwen25-7b-bidstyle-lora-v6"
 
@@ -88,7 +91,7 @@ def ask(target: tuple[str, str], req: str) -> str | None:
         if target[0] == "local":
             return ask_local(req, model)
         if "/v1" not in base_url:  # model-gateway 私有协议；带 /v1 走 OpenAI 兼容（Ollama/vLLM）
-            r = httpx.post(f"{base_url}/llm/chat", json={"messages": messages, "temperature": 0}, timeout=120)
+            r = httpx.post(f"{base_url}/llm/chat", json={"messages": messages, "temperature": 0}, headers=GATEWAY_HEADERS, timeout=120)
             r.raise_for_status()
             text = r.json()["data"]["content"]
         else:
@@ -130,7 +133,7 @@ def main() -> int:
 
     with httpx.Client(timeout=60) as c:
         for tag, records in all_records.items():
-            m = c.post(f"{EVAL}/eval/judge/run", json={"records": records}).json()["data"]["metrics"]
+            m = c.post(f"{EVAL}/eval/judge/run", json={"records": records}, headers=EVAL_HEADERS).json()["data"]["metrics"]
             print(f"[{tag}] 一致率 {m['agreement_rate']}（{m['agreed']}/{m['total']}）")
     return 0
 

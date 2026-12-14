@@ -10,15 +10,27 @@ import statistics
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator
 
+from app.core.config import get_settings
 from app.db import SessionLocal, init_db
 from app.models import EvalDataset, EvalRun
 
 init_db()
+settings = get_settings()
 
 app = FastAPI(title="智标 BidAI - 评测中台", version="0.2.0")
+
+
+@app.middleware("http")
+async def api_key_guard(request: Request, call_next):
+    """服务级鉴权：配置 EVAL_API_KEY 后，除健康检查外均需 X-API-Key。"""
+    if settings.EVAL_API_KEY and request.url.path not in ("/health", "/docs", "/openapi.json", "/redoc"):
+        if request.headers.get("X-API-Key") != settings.EVAL_API_KEY:
+            return JSONResponse({"code": 401, "message": "unauthorized", "data": None}, status_code=401)
+    return await call_next(request)
 
 METRIC_TYPES = (
     "extract",

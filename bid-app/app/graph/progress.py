@@ -4,11 +4,26 @@
 逐条判定使用原子 UPDATE 累加，避免并行分支丢更新。
 """
 from datetime import datetime, timezone
+from functools import wraps
+import threading
 
 from sqlalchemy import update
 
 from app.db.session import SessionLocal
 from app.models.job import CheckProgress
+
+# 并行 judge 分支会同时写进度；单连接（测试 StaticPool）或 SQLite 写锁下需串行化
+_LOCK = threading.Lock()
+
+
+def _serialized(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        with _LOCK:
+            return fn(*args, **kwargs)
+
+    return wrapper
+
 
 STAGE_ORDER = ["prepare", "llm", "judge", "confirm", "verify", "persist", "done"]
 VERDICT_FIELDS = {
@@ -27,6 +42,7 @@ def _row(db, project_id: int) -> CheckProgress | None:
     return db.query(CheckProgress).filter(CheckProgress.project_id == project_id).first()
 
 
+@_serialized
 def start(project_id: int, total: int) -> None:
     with SessionLocal() as db:
         row = _row(db, project_id)
@@ -48,6 +64,7 @@ def start(project_id: int, total: int) -> None:
         db.commit()
 
 
+@_serialized
 def set_stage(project_id: int, stage: str, status: str = "running") -> None:
     with SessionLocal() as db:
         if _row(db, project_id) is None:
@@ -61,6 +78,7 @@ def set_stage(project_id: int, stage: str, status: str = "running") -> None:
         db.commit()
 
 
+@_serialized
 def item_done(project_id: int, verdict: str) -> None:
     values = {"done": CheckProgress.done + 1, "updated_at": _now(), "stage": "judge"}
     field = VERDICT_FIELDS.get(verdict)
@@ -71,6 +89,7 @@ def item_done(project_id: int, verdict: str) -> None:
         db.commit()
 
 
+@_serialized
 def finish(project_id: int, summary: dict) -> None:
     total = summary.get("total", 0)
     with SessionLocal() as db:
@@ -93,6 +112,7 @@ def finish(project_id: int, summary: dict) -> None:
         db.commit()
 
 
+@_serialized
 def fail(project_id: int, error: str) -> None:
     with SessionLocal() as db:
         db.execute(

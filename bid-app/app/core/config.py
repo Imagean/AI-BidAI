@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     # LLM 增强可选：配置了 LLM_API_KEY 时通过 model-gateway 调用，失败静默回退规则引擎
     LLM_API_KEY: str = ""
     LLM_GATEWAY_URL: str = "http://127.0.0.1:8004/llm/chat"
+    # model-gateway 服务级鉴权（与网关 GATEWAY_API_KEY 一致；为空表示未启用）
+    GATEWAY_API_KEY: str = ""
     # Chroma 向量库：CHROMA_URL（HTTP 服务，docker-compose）优先；为空时用本地持久化目录；
     # CHROMA_PATH=":ephemeral:" 时用内存模式（测试）。均不可用时 RAG 静默降级。
     CHROMA_URL: str = ""

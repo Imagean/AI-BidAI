@@ -1,0 +1,9 @@
+{
+  "labeled_total": 480,
+  "docs": 31,
+  "gold_items": 62,
+  "by_category": {
+    "qualification": 52,
+    "performance": 10
+  }
+}

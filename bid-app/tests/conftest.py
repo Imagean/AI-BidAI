@@ -8,6 +8,8 @@ os.environ["LLM_API_KEY"] = ""
 # Chroma 用内存模式 + HashEmbedding，保证测试确定性且不下载模型
 os.environ["CHROMA_PATH"] = ":ephemeral:"
 os.environ["EMBEDDING_MODEL"] = ""
+# 测试不触发真实 OCR 模型加载
+os.environ["TENDER_OCR_ENABLED"] = "0"
 
 import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402

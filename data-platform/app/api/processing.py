@@ -10,17 +10,13 @@ from pydantic import BaseModel, Field
 from sqlalchemy import inspect, text
 
 from app.core.config import get_settings
-from app.crawler.service import _make_session
+from app.crawler.service import make_session, sanitize_filename
 
 router = APIRouter()
 settings = get_settings()
 
 CHAPTER_RE = re.compile(r"^第[一二三四五六七八九十百\d]+(?:章|部分)[、.．:：\s]*\S+")
 ALLOWED = {".pdf", ".docx"}
-
-
-def _safe_name(name: str) -> str:
-    return re.sub(r'[\\/:*?"<>|]+', "_", Path(name).name)[:100]
 
 
 def _parse_pdf(path: Path) -> tuple[list[dict], dict]:
@@ -99,7 +95,7 @@ async def process_file(file: UploadFile):
         raise HTTPException(status_code=400, detail="仅支持 .pdf / .docx")
     out_dir = Path(settings.STORAGE_DIR) / "processing"
     out_dir.mkdir(parents=True, exist_ok=True)
-    saved = out_dir / f"{datetime.now().strftime('%Y%m%d%H%M%S')}_{_safe_name(file.filename or 'file')}"
+    saved = out_dir / f"{datetime.now().strftime('%Y%m%d%H%M%S')}_{sanitize_filename(file.filename or 'file')}"
     saved.write_bytes(await file.read())
     try:
         chunks, quality = _parse_pdf(saved) if suffix == ".pdf" else _parse_docx(saved)
@@ -129,7 +125,7 @@ class DatasetExportIn(BaseModel):
 @router.post("/datasets/export")
 def export_dataset(body: DatasetExportIn):
     """导出共享业务库数据为 JSONL 数据集（公告 / 要求项 / 标注集）。"""
-    db = _make_session()
+    db = make_session()
     try:
         if body.kind == "announcement":
             rows = db.execute(

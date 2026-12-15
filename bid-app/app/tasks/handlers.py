@@ -33,7 +33,7 @@ def run_check_task(payload: dict) -> dict:
 
 def run_file_parse(payload: dict) -> dict:
     """后台解析招标/答疑文件。"""
-    from app.api.bidding import parse_tender_file_service
+    from app.services.documents import parse_tender_file_service
 
     with SessionLocal() as db:
         return parse_tender_file_service(int(payload["file_id"]), _load_user(db, payload["user_id"]), db)
@@ -41,7 +41,7 @@ def run_file_parse(payload: dict) -> dict:
 
 def run_requirement_extract(payload: dict) -> dict:
     """后台抽取要求项。"""
-    from app.api.bidding import extract_requirements_service
+    from app.services.documents import extract_requirements_service
 
     with SessionLocal() as db:
         return extract_requirements_service(int(payload["file_id"]), _load_user(db, payload["user_id"]), db)
@@ -49,7 +49,7 @@ def run_requirement_extract(payload: dict) -> dict:
 
 def run_draft_generate(payload: dict) -> dict:
     """后台生成标书应答草稿。"""
-    from app.api.bidding import drafts_generate_service
+    from app.services.drafts import drafts_generate_service
 
     with SessionLocal() as db:
         return drafts_generate_service(

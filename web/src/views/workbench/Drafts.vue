@@ -77,6 +77,9 @@
             <el-table-column label="来源草稿" width="100">
               <template #default="{ row }">v{{ row.draft_version }}</template>
             </el-table-column>
+            <el-table-column label="生成模型" width="100">
+              <template #default="{ row }"><el-tag size="small" type="info">{{ MODEL_LABEL[row.model_name] || row.model_name || '-' }}</el-tag></template>
+            </el-table-column>
             <el-table-column prop="note" label="备注" min-width="140" show-overflow-tooltip />
             <el-table-column prop="created_by" label="签发人" width="100" />
             <el-table-column label="操作" width="130">
@@ -139,6 +142,15 @@
           <h2>{{ previewCurrent.title }}</h2>
           <p v-for="(p, idx) in previewCurrent.paragraphs" :key="idx">{{ p }}</p>
         </div>
+        <el-alert
+          v-if="preview.disclaimer"
+          type="info"
+          :closable="false"
+          show-icon
+          title="合规免责声明"
+          :description="preview.disclaimer"
+          style="margin-top: 12px"
+        />
       </div>
     </el-dialog>
 
@@ -182,6 +194,13 @@ const SOURCE_LABEL = {
   llm: '云端模型',
   finetune: '微调文风',
   asset: '历史资产',
+}
+const MODEL_LABEL = {
+  template: '模板',
+  asset: '历史资产',
+  gateway: '云端/网关',
+  finetune: '微调文风',
+  llm: '云端模型',
 }
 const previewCurrent = computed(() => {
   const data = preview.value
@@ -366,7 +385,7 @@ async function confirmSign() {
       draft_version: currentVersion.value,
       note: signNote.value,
     })
-    ElMessage.success(`已签发 v${data.version}（来源草稿 v${data.draft_version}）`)
+    ElMessage.success(`已签发 v${data.version}（来源草稿 v${data.draft_version}，模型 ${MODEL_LABEL[data.model_name] || data.model_name || '-'}）`)
     signDialog.value = false
     await loadSigned()
   } finally {

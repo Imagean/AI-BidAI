@@ -1,0 +1,428 @@
+"""文档解析与要求抽取服务（API 路由与异步任务共用）。"""
+import json
+import os
+import re
+import tempfile
+from pathlib import Path
+
+from fastapi import HTTPException
+from sqlalchemy.orm import Session
+
+from app.core import llm
+from app.core.config import get_settings
+from app.core.llm import parse_llm_array
+from app.core.platform_config import get_config_value
+from app.core.text import unwrap_imported_text
+from app.models.bidding import CheckResult, LawDoc, RequirementItem, TenderChunk
+from app.models.tender import TenderFile
+from app.services.check import match_law_keyword
+from app.services.rag_sync import sync_tender_chunks
+from app.services.task_sync import sync_project_tasks
+
+settings = get_settings()
+
+# ---------- 1. 解析辅助 ----------
+# 章节标题：第X章/第X部分，及两类前附表
+CHAPTER_RE = re.compile(r"^第[一二三四五六七八九十百\d]+(?:章|部分)[、.．:：\s]*\S+")
+SPECIAL_CHAPTERS = ("投标人须知前附表", "评标办法前附表")
+
+
+def _quality_path(file_path: str) -> Path:
+    return Path(str(file_path) + ".quality.json")
+
+
+def _write_quality(file_path: str, quality: dict) -> None:
+    try:
+        _quality_path(file_path).write_text(json.dumps(quality, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _ocr_pdf_page(page) -> str:
+    """扫描页 OCR（EasyOCR 未安装/未启用/失败时返回空串，不阻断解析）。"""
+    if not settings.TENDER_OCR_ENABLED:
+        return ""
+    try:
+        import importlib.util
+
+        if importlib.util.find_spec("easyocr") is None:
+            return ""
+        from app.ocr.cert_ocr import ocr_image
+
+        fd, tmp_path = tempfile.mkstemp(suffix=".png")
+        os.close(fd)
+        try:
+            page.get_pixmap(dpi=180).save(tmp_path)
+            return ocr_image(tmp_path)
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    except Exception:  # noqa: BLE001 OCR 不可用时静默跳过
+        return ""
+
+
+def parse_tender_file_service(file_id: int, user, db: Session) -> dict:
+    """解析招标/答疑文件为章节切片并写入解析质量报告。"""
+    from app.api.auth import write_audit
+    from app.integrations.n8n import push_event_async_safe
+
+    tender_file = db.get(TenderFile, file_id)
+    if tender_file is None:
+        raise HTTPException(status_code=404, detail="文件不存在")
+    suffix = Path(tender_file.file_path).suffix.lower()
+    tender_file.parse_status = "parsing"
+    db.commit()
+    db.query(TenderChunk).filter(TenderChunk.file_id == file_id).delete()
+    chunk_count, chars = 0, 0
+    current_chapter = ""
+
+    def add_line(line: str, page_no: int) -> None:
+        nonlocal chunk_count, chars, current_chapter
+        if CHAPTER_RE.match(line):
+            current_chapter = line[:128]
+        else:
+            for special in SPECIAL_CHAPTERS:
+                if line.startswith(special):
+                    current_chapter = special
+                    break
+        db.add(TenderChunk(file_id=file_id, chapter=current_chapter, page_no=page_no, content=line[:2000]))
+        chunk_count += 1
+        chars += len(line)
+
+    try:
+        if suffix == ".docx":
+            from docx import Document
+
+            doc = Document(tender_file.file_path)
+            para_count = 0
+            for p in doc.paragraphs:
+                raw = p.text.strip()
+                if not raw:
+                    continue
+                page_no, text = unwrap_imported_text(raw)
+                for line in text.splitlines():
+                    line = line.strip()
+                    if line:
+                        add_line(line, page_no)
+                        para_count += 1
+            table_count = 0
+            for table in doc.tables:
+                table_count += 1
+                for row in table.rows:
+                    cells = [c.text.strip() for c in row.cells if c.text.strip()]
+                    if cells:
+                        add_line(" | ".join(cells), 0)
+            quality = {
+                "file_type": "docx",
+                "paragraphs": para_count,
+                "tables": table_count,
+                "chunks": chunk_count,
+                "chars": chars,
+                "note": "Word 无固定页码，chunk.page_no 统一为 0",
+            }
+        else:
+            try:  # 新版 PyMuPDF 用 pymupdf，旧版用 fitz
+                import pymupdf as fitz
+            except ImportError:  # noqa: F401
+                import fitz
+
+            doc = fitz.open(tender_file.file_path)
+            pages, text_pages, scanned_pages, ocr_pages = 0, 0, 0, 0
+            for page in doc:
+                pages += 1
+                page_no = page.number + 1
+                text = page.get_text()
+                if len(text.strip()) >= 20:
+                    text_pages += 1
+                else:
+                    scanned_pages += 1
+                    ocr_text = _ocr_pdf_page(page)
+                    if ocr_text.strip():
+                        ocr_pages += 1
+                        text = f"{text}\n{ocr_text}"
+                for raw_line in text.splitlines():
+                    line = raw_line.strip()
+                    if line:
+                        add_line(line, page_no)
+            doc.close()
+            quality = {
+                "file_type": "pdf",
+                "pages": pages,
+                "text_pages": text_pages,
+                "scanned_pages": scanned_pages,
+                "ocr_pages": ocr_pages,
+                "chunks": chunk_count,
+                "chars": chars,
+                "note": (
+                    f"扫描页 {ocr_pages} 页已 OCR 识别"
+                    if ocr_pages
+                    else ("scanned_pages>0 表示存在无文本层页面，建议 OCR" if scanned_pages else "全部页面含文本层")
+                ),
+            }
+        tender_file.parse_status = "done"
+        db.commit()
+    except Exception:  # noqa: BLE001
+        db.rollback()
+        tender_file.parse_status = "failed"
+        db.commit()
+        raise HTTPException(status_code=400, detail="文件文本提取失败，请确认格式（PDF/DOCX）")
+
+    _write_quality(tender_file.file_path, quality)
+    write_audit(db, user, "update", "tender_file", f"解析文件 {file_id}，chunk={chunk_count}")
+    push_event_async_safe(
+        db,
+        "parse.completed",
+        {"file_id": file_id, "project_id": tender_file.project_id, "file_name": tender_file.file_name, "chunks": chunk_count},
+    )
+    return {"chunks": chunk_count, "quality": quality}
+
+
+# ---------- 2. 要求抽取（规则 + 分段 LLM） ----------
+REQ_FEATURE_RE = re.compile(r"须|应|具备|持有|提供|不得|超过|不低于|不少于|至少|★|▲|密封|盖章|份数")
+CATEGORY_RULES = [
+    (r"资质|等级", "qualification"),
+    (r"业绩|合同", "performance"),
+    (r"财务|资本|利润", "finance"),
+    (r"签|盖章|密封|份数", "formal"),
+]
+NUMERIC_RE = re.compile(r"(?:不低于|不少于|不超过|超过|至少)\s*(\d+)|(\d+)\s*(?:个|项|家|份|年)")
+DOCUMENT_RE = re.compile(r"提供|证书|证明|复印件|执照")
+STAR_RE = re.compile(r"★|▲")
+STAR_INFERRED_RE = re.compile(r"实质性|否决|无效标|拒绝")
+
+EXTRACT_SYSTEM_PROMPT = """你是招投标文件分析专家。从给定的招标文件文本中抽取全部"要求条款"（对投标人提出的资格、业绩、财务、技术、形式、评分等要求）。
+只输出一个JSON数组，不要任何解释或markdown代码块，每个元素格式：
+{"content": "要求原文", "clause_nature": "star|star_inferred|normal", "category": "qualification|performance|finance|tech|formal|score", "judge_type": "boolean|numeric|document", "judge_value": "数值阈值或空字符串"}
+规则：带★或明确写"实质性要求"的条款用star；写了"实质性"但无★用star_inferred；数值型阈值（如"不少于3个"）judge_type=numeric且judge_value填数字；形式要求（签字盖章/密封/份数）用formal。"""
+
+# 分段 LLM 抽取参数：按字符预算分批，最多处理前 N 批（超出部分由规则引擎兜底补充）
+EXTRACT_BATCH_CHARS = 6000
+EXTRACT_MAX_BATCHES = 12
+
+
+def _star_patterns(rules: dict | None) -> tuple[re.Pattern, re.Pattern]:
+    """由 F16 配置生成星标匹配正则，配置缺失或非法时回退内置规则。"""
+    try:
+        direct = [str(k) for k in (rules or {}).get("direct_keywords") or [] if str(k)]
+        inferred = [str(k) for k in (rules or {}).get("inferred_keywords") or [] if str(k)]
+    except (AttributeError, TypeError):
+        direct, inferred = [], []
+    direct_re = re.compile("|".join(re.escape(k) for k in direct)) if direct else STAR_RE
+    inferred_re = re.compile("|".join(re.escape(k) for k in inferred)) if inferred else STAR_INFERRED_RE
+    return direct_re, inferred_re
+
+
+def _enforce_star_nature(
+    nature: str,
+    content: str,
+    direct_re: re.Pattern = STAR_RE,
+    inferred_re: re.Pattern = STAR_INFERRED_RE,
+) -> str:
+    """★条款双通道：规则关键词命中强制标星，优先级高于 LLM 分类（PRD F4）。"""
+    if direct_re.search(content or ""):
+        return "star"
+    if nature == "normal" and inferred_re.search(content or ""):
+        return "star_inferred"
+    return nature if nature in ("star", "star_inferred", "normal") else "normal"
+
+
+def _classify_line(
+    line: str,
+    direct_re: re.Pattern = STAR_RE,
+    inferred_re: re.Pattern = STAR_INFERRED_RE,
+) -> tuple[str, str, str, str | None, float]:
+    """对单行文本做分类，返回 (category, clause_nature, judge_type, judge_value, confidence)。"""
+    category = "tech"
+    for pattern, cat in CATEGORY_RULES:
+        if re.search(pattern, line):
+            category = cat
+            break
+    if direct_re.search(line):
+        nature = "star"
+    elif inferred_re.search(line):
+        nature = "star_inferred"
+    else:
+        nature = "normal"
+
+    judge_type, judge_value = "boolean", None
+    num_match = NUMERIC_RE.search(line)
+    if num_match:
+        judge_type = "numeric"
+        judge_value = num_match.group(1) or num_match.group(2)
+    elif DOCUMENT_RE.search(line):
+        judge_type = "document"
+
+    confidence = 0.7
+    if nature == "star":
+        confidence += 0.1
+    elif nature == "star_inferred":
+        confidence += 0.05
+    if category != "tech":
+        confidence += 0.05
+    return category, nature, judge_type, judge_value, round(min(confidence, 0.95), 2)
+
+
+def _normalize_llm_item(it: dict) -> dict | None:
+    """对 LLM 单条输出做字段类型与枚举校验（JSON Schema 式强校验）。"""
+    if not isinstance(it, dict):
+        return None
+    content = str(it.get("content", "")).strip()
+    if not content:
+        return None
+    source_page = 0
+    if content.startswith("[P") and "]" in content[:8]:
+        try:
+            source_page = int(content[2 : content.index("]")])
+            content = content[content.index("]") + 1 :].strip()
+        except ValueError:
+            pass
+    if not content:
+        return None
+    valid_cats = {"qualification", "performance", "finance", "tech", "formal", "score"}
+    valid_natures = {"star", "star_inferred", "normal"}
+    valid_judges = {"boolean", "numeric", "document"}
+    judge_value = it.get("judge_value") or ""
+    return {
+        "content": content[:2000],
+        "clause_nature": it.get("clause_nature") if it.get("clause_nature") in valid_natures else "normal",
+        "category": it.get("category") if it.get("category") in valid_cats else "tech",
+        "judge_type": it.get("judge_type") if it.get("judge_type") in valid_judges else "document",
+        "judge_value": str(judge_value)[:64],
+        "source_page": source_page,
+    }
+
+
+def _llm_extract_requirements(chunks) -> list[dict] | None:
+    """分段 LLM 抽取要求条款：按字符预算分批调用，合并去重；全部失败返回 None 回退规则。"""
+    if not settings.LLM_API_KEY or not chunks:
+        return None
+    lines = [f"[P{c.page_no}] {c.content.strip()}" for c in chunks if c.content.strip()]
+    if not lines:
+        return None
+    batches: list[list[str]] = []
+    current: list[str] = []
+    size = 0
+    for line in lines:
+        if current and size + len(line) > EXTRACT_BATCH_CHARS:
+            batches.append(current)
+            current, size = [], 0
+        current.append(line)
+        size += len(line)
+    if current:
+        batches.append(current)
+
+    out: list[dict] = []
+    succeeded = False
+    for batch in batches[:EXTRACT_MAX_BATCHES]:
+        prompt = f"{EXTRACT_SYSTEM_PROMPT}\n\n招标文件文本：\n" + "\n".join(batch)
+        raw = llm.llm_chat(prompt, timeout=120.0, scene="extract")
+        arr = parse_llm_array(raw)
+        if arr is None:
+            continue
+        succeeded = True
+        for it in arr:
+            normalized = _normalize_llm_item(it)
+            if normalized:
+                out.append(normalized)
+    return out if succeeded and out else ([] if succeeded else None)
+
+
+def extract_requirements_service(file_id: int, user, db: Session) -> dict:
+    """抽取文件要求项并写入要求库（含关联法规与任务同步）。"""
+    from app.api.auth import write_audit
+
+    tender_file = db.get(TenderFile, file_id)
+    if tender_file is None:
+        raise HTTPException(status_code=404, detail="文件不存在")
+    project_id = tender_file.project_id
+    chunks = db.query(TenderChunk).filter(TenderChunk.file_id == file_id).order_by(TenderChunk.id).all()
+
+    # 重新抽取：只清掉该文件的旧要求（保留其他文件），并失效依赖旧要求的检查结果
+    db.query(CheckResult).filter(CheckResult.project_id == project_id).delete()
+    db.query(RequirementItem).filter(
+        RequirementItem.project_id == project_id, RequirementItem.file_id == file_id
+    ).delete()
+
+    seen_quotes: set[str] = set()
+    # 编号在项目内延续，避免多文件条目的 R 编号重复
+    seq = 0
+    for (existing_no,) in db.query(RequirementItem.item_no).filter(
+        RequirementItem.project_id == project_id
+    ).all():
+        digits = re.sub(r"\D", "", existing_no or "")
+        if digits:
+            seq = max(seq, int(digits))
+    items: list[RequirementItem] = []
+    mode = "rules"
+    direct_re, inferred_re = _star_patterns(get_config_value(db, "star_rules"))
+    laws = [
+        {"law_name": law.law_name, "article_no": law.article_no, "content": law.content}
+        for law in db.query(LawDoc).all()
+    ]
+
+    # 1) LLM 优先抽取（分段调用；配置了密钥才启用）
+    llm_items = _llm_extract_requirements(chunks)
+    if llm_items:
+        mode = "llm+rules"
+        for it in llm_items:
+            content = it["content"]
+            if content in seen_quotes:
+                continue
+            seen_quotes.add(content)
+            seq += 1
+            nature = _enforce_star_nature(it["clause_nature"], content, direct_re, inferred_re)
+            items.append(
+                RequirementItem(
+                    project_id=project_id,
+                    file_id=file_id,
+                    item_no=f"R{seq:03d}",
+                    clause_nature=nature,
+                    category=it["category"],
+                    content=content,
+                    source_page=it["source_page"],
+                    source_quote=content,
+                    judge_type=it["judge_type"],
+                    judge_value=it["judge_value"],
+                    law_citation=match_law_keyword(laws, it["category"], content),
+                    confidence=0.9,
+                )
+            )
+
+    # 2) 规则引擎兜底：补 LLM 漏抽的行（按内容包含去重）
+    for chunk in chunks:
+        line = chunk.content.strip()
+        if not line or line in seen_quotes or line == chunk.chapter:
+            continue
+        if not REQ_FEATURE_RE.search(line):
+            continue
+        if any(line in s or s in line for s in seen_quotes):
+            continue
+        seen_quotes.add(line)
+        seq += 1
+        category, nature, judge_type, judge_value, confidence = _classify_line(line, direct_re, inferred_re)
+        items.append(
+            RequirementItem(
+                project_id=project_id,
+                file_id=file_id,
+                item_no=f"R{seq:03d}",
+                clause_nature=nature,
+                category=category,
+                content=line,
+                source_page=chunk.page_no,
+                source_quote=line,
+                judge_type=judge_type,
+                judge_value=judge_value,
+                law_citation=match_law_keyword(laws, category, line),
+                confidence=confidence,
+            )
+        )
+
+    for item in items:
+        db.add(item)
+    db.commit()
+    sync_tender_chunks(db, project_id)  # 招标侧切片入向量库（失败静默）
+    sync_project_tasks(db, project_id)  # 生成"确认抽取要求"待办
+    write_audit(db, user, "create", "requirement_item", f"抽取要求 {seq} 条（mode={mode}，文件 {file_id}）")
+    return {"count": seq, "mode": mode}

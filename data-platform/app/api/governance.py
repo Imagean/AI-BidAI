@@ -1,6 +1,6 @@
 """数据治理最小接口：库表统计与清洗（直接读写共享 announcement 表）。
 
-复用 app/crawler/service.py 的 AnnouncementRow 映射与 _make_session 会话方式。
+复用 app/crawler/service.py 的 AnnouncementRow 映射与 make_session 会话方式。
 统一响应格式：{"code": 0, "message": "ok", "data": ...}
 """
 from collections import defaultdict
@@ -11,7 +11,7 @@ from fastapi import APIRouter
 from pydantic import BaseModel
 from sqlalchemy import func
 
-from app.crawler.service import AnnouncementRow, _make_session
+from app.crawler.service import AnnouncementRow, make_session
 
 router = APIRouter()
 
@@ -45,7 +45,7 @@ class CleanRequest(BaseModel):
 @router.get("/stats")
 def stats():
     """公告库统计：总量 / 按来源分布 / 招标文件（已落盘）数。"""
-    db = _make_session()
+    db = make_session()
     try:
         total = db.query(func.count(AnnouncementRow.id)).scalar() or 0
         by_source_rows = (
@@ -87,7 +87,7 @@ def clean_run(body: CleanRequest):
 
     dry_run=True 只统计不落库；dry_run=False 真正截断标题并删除重复行。
     """
-    db = _make_session()
+    db = make_session()
     try:
         rows = db.query(AnnouncementRow).all()
         scanned = len(rows)

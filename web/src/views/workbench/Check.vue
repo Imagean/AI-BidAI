@@ -8,6 +8,10 @@
         <el-button type="primary" :disabled="!pid" :loading="running" @click="runCheck">运行自查</el-button>
         <el-button type="success" plain :disabled="!pid" :loading="asyncLoading" @click="runAsyncCheck">后台执行</el-button>
         <el-button :disabled="!pid" @click="loadReport">刷新报告</el-button>
+        <el-button type="danger" plain :disabled="!pid || !items.length" @click="openSign">确认签发报告</el-button>
+        <el-tag v-if="signed" type="success" size="small">
+          已签发 v{{ signed.version }} · {{ signed.signed_by }} · {{ signed.model_name }}
+        </el-tag>
         <el-button
           v-if="pending.length || progress?.status === 'waiting_human'"
           type="warning"
@@ -16,6 +20,16 @@
         >继续人工裁决{{ pending.length ? `（${pending.length}）` : '' }}</el-button>
       </div>
     </el-card>
+
+    <el-alert
+      v-if="disclaimer"
+      style="margin-top: 12px"
+      type="info"
+      :closable="false"
+      show-icon
+      title="合规免责声明"
+      :description="disclaimer"
+    />
 
     <el-card v-if="running || (progress && progress.status !== 'idle')" style="margin-top: 12px" header="自查流水线进度">
       <el-steps :active="stageIndex" finish-status="success" simple>
@@ -180,6 +194,20 @@
         <el-button type="primary" :loading="resuming" @click="submitResume">提交裁决并恢复流水线</el-button>
       </template>
     </el-dialog>
+    <el-dialog v-model="signDialog" title="确认签发自查报告" width="540px">
+      <el-alert
+        type="warning"
+        :closable="false"
+        show-icon
+        :title="`AI 生成报告须经人工确认签发，签发后固化版本、确认人与模型标识（当前模型：${signedModelHint}）`"
+        style="margin-bottom: 12px"
+      />
+      <el-input v-model="signNote" type="textarea" :rows="3" placeholder="签发备注（如：已逐条复核并确认）" />
+      <template #footer>
+        <el-button @click="signDialog = false">取消</el-button>
+        <el-button type="primary" :loading="signLoading" @click="confirmSign">确认签发</el-button>
+      </template>
+    </el-dialog>
     <el-dialog v-model="textVisible" :title="textTitle" width="760px">
       <el-input v-model="textContent" type="textarea" :rows="18" readonly />
     </el-dialog>
@@ -242,6 +270,12 @@ const pdfPage = ref(1)
 const pdfPages = ref(0)
 const pdfLoading = ref(false)
 const pdfQuote = ref('')
+const signed = ref(null)
+const disclaimer = ref('')
+const signDialog = ref(false)
+const signNote = ref('')
+const signLoading = ref(false)
+const signedModelHint = ref('rules')
 let pdfDoc = null
 let pdfFileId = null
 let pdfjsLib = null
@@ -277,6 +311,8 @@ function onProjectChange() {
   interrupted.value = false
   pending.value = []
   dialogVisible.value = false
+  signed.value = null
+  disclaimer.value = ''
   loadReport()
   loadPending()
   loadPrechecks()
@@ -429,8 +465,33 @@ async function loadReport() {
     const data = await request.get(`/projects/${pid.value}/check/report`)
     items.value = data.items || []
     if (data.summary) summary.value = data.summary
+    signed.value = data.signed || null
+    disclaimer.value = data.disclaimer || ''
+    signedModelHint.value =
+      signed.value?.model_name || ((data.items || []).some((i) => i.judge_path === 'llm') ? 'gateway' : 'rules')
   } finally {
     loading.value = false
+  }
+}
+
+function openSign() {
+  signNote.value = ''
+  signDialog.value = true
+}
+
+async function confirmSign() {
+  signLoading.value = true
+  try {
+    const data = await request.post(
+      `/projects/${pid.value}/check/sign`,
+      { note: signNote.value },
+      { timeout: 60000 }
+    )
+    ElMessage.success(`已签发自查报告 v${data.version}（确认人：${data.signed_by}，模型：${data.model_name}）`)
+    signDialog.value = false
+    await loadReport()
+  } finally {
+    signLoading.value = false
   }
 }
 

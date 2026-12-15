@@ -59,7 +59,7 @@ def test_vector_store_upsert_query():
 
 def test_judge_rag_path():
     """tech 类要求走企业侧 RAG：命中 → partial/rag；未命中 → insufficient/rag。"""
-    from app.api.bidding import _judge_requirement
+    from app.services.check import _judge_requirement
     from app.rag import reset_client, upsert
 
     reset_client()
@@ -121,7 +121,7 @@ def test_rag_degrades_when_chroma_down(monkeypatch):
     assert vs.upsert("company", ["x-1"], ["文本"]) is False
     assert vs.query("company", "任意") == []
 
-    from app.api.bidding import _judge_requirement
+    from app.services.check import _judge_requirement
 
     # 让 _judge_requirement 内的 rag_query 也走被 patch 的 get_client
     import app.rag as rag_pkg

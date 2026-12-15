@@ -18,9 +18,9 @@ router = APIRouter(prefix="/api/company", tags=["company"])
 def _sync(kind: str, row_id: int, text: str, meta: dict) -> None:
     """企业侧向量入库（失败静默），复用 bidding 的 sync helper。"""
     try:
-        from app.api.bidding import _sync_company_row
+        from app.services.rag_sync import sync_company_row
 
-        _sync_company_row(kind, row_id, text, meta)
+        sync_company_row(kind, row_id, text, meta)
     except Exception:  # noqa: BLE001
         pass
 

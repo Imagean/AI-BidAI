@@ -7,7 +7,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.api.bidding import _aggregate_agent_stats, _amount_band, _amount_wan
+from app.api.bidding import _aggregate_agent_stats
+from app.core.money import amount_band as _amount_band
+from app.core.money import parse_amount_wan as _amount_wan
 
 
 # ---------- 中标率看板：金额解析 ----------

@@ -19,10 +19,11 @@ from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.api.auth import write_audit
+from app.core.compliance import COMPLIANCE_DISCLAIMER, is_demo_record
 from app.core.config import get_settings
 from app.core.deps import get_current_user, require_admin
 from app.core.llm import llm_chat as _llm_chat
-from app.core.llm import parse_llm_array, parse_llm_object
+from app.core.llm import parse_llm_object
 from app.core.money import (
     AMOUNT_BAND_LABELS,
     AMOUNT_BANDS,
@@ -30,7 +31,23 @@ from app.core.money import (
     parse_amount_wan,
 )
 from app.core.platform_config import DEFAULT_CONFIGS, get_config_value, list_configs
+from app.core.text import unwrap_imported_text as _unwrap_imported_text
 from app.db.session import get_db
+from app.services.rag_sync import (
+    sync_asset_row as _sync_asset_row,
+    sync_company_row as _sync_company_row,
+    sync_law_row as _sync_law_row,
+)
+from app.services.drafts import drafts_generate_service
+from app.services.documents import (
+    _quality_path,
+    extract_requirements_service,
+    parse_tender_file_service,
+)
+from app.services.task_sync import (
+    requirement_task_label as _requirement_task_label,
+    sync_project_tasks as _sync_project_tasks,
+)
 from app.services.check import (
     CERT_LEVELS,
     LAW_CATEGORY_KEYWORDS,
@@ -78,13 +95,6 @@ router = APIRouter(prefix="/api", tags=["bidding"])
 
 DOCX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
-# 统一金额工具（历史函数名保留给内部调用与测试）
-_amount_band = amount_band
-
-
-def _amount_wan(text: str | None) -> float | None:
-    return parse_amount_wan(text)
-
 
 # ---------- 通用辅助 ----------
 def _get_project(db: Session, project_id: int) -> TenderProject:
@@ -95,95 +105,6 @@ def _get_project(db: Session, project_id: int) -> TenderProject:
 
 
 # _llm_chat 由 app.core.llm 统一提供（保持模块内可 monkeypatch 的全局名）
-
-
-# ---------- RAG 向量同步（Chroma 四集合，失败静默降级） ----------
-def _sync_tender_chunks(db: Session, project_id: int) -> bool:
-    """招标侧切片入库（解析/抽取后调用，幂等）。"""
-    from app.models.tender import TenderFile
-    from app.rag import upsert
-
-    file_ids = [f.id for f in db.query(TenderFile).filter(TenderFile.project_id == project_id).all()]
-    if not file_ids:
-        return False
-    chunks = db.query(TenderChunk).filter(TenderChunk.file_id.in_(file_ids)).all()
-    return upsert(
-        "tender",
-        [f"c{c.id}" for c in chunks],
-        [c.content for c in chunks],
-        [{"project_id": project_id, "file_id": c.file_id, "page_no": c.page_no, "chapter": c.chapter or ""} for c in chunks],
-    )
-
-
-def _sync_company_row(kind: str, row_id: int, text: str, meta: dict) -> bool:
-    """企业侧单条材料入库。"""
-    from app.rag import upsert
-
-    meta = {"kind": kind, **meta}
-    return upsert("company", [f"{kind}-{row_id}"], [text], [meta])
-
-
-def _sync_law_row(row_id: int, law_name: str, article_no: str, content: str) -> bool:
-    """法规侧单条入库。"""
-    from app.rag import upsert
-
-    return upsert("law", [f"law-{row_id}"], [content], [{"law_name": law_name, "article_no": article_no}])
-
-
-def _sync_asset_row(row_id: int, title: str, content: str, won: bool) -> bool:
-    """标书资产侧单条入库。"""
-    from app.rag import upsert
-
-    return upsert("assets", [f"asset-{row_id}"], [f"{title}\n{content}"], [{"title": title, "won": won}])
-
-
-EXTRACT_SYSTEM_PROMPT = """你是招投标文件分析专家。从给定的招标文件文本中抽取全部"要求条款"（对投标人提出的资格、业绩、财务、技术、形式、评分等要求）。
-只输出一个JSON数组，不要任何解释或markdown代码块，每个元素格式：
-{"content": "要求原文", "clause_nature": "star|star_inferred|normal", "category": "qualification|performance|finance|tech|formal|score", "judge_type": "boolean|numeric|document", "judge_value": "数值阈值或空字符串"}
-规则：带★或明确写"实质性要求"的条款用star；写了"实质性"但无★用star_inferred；数值型阈值（如"不少于3个"）judge_type=numeric且judge_value填数字；形式要求（签字盖章/密封/份数）用formal。"""
-
-
-def _llm_extract_requirements(chunks) -> list[dict] | None:
-    """LLM 抽取要求条款，返回规范化 dict 列表；失败返回 None（回退规则）。"""
-    if not settings.LLM_API_KEY or not chunks:
-        return None
-    # 拼接文本（带页码标记），超长截断
-    lines = [f"[P{c.page_no}] {c.content.strip()}" for c in chunks if c.content.strip()]
-    text = "\n".join(lines)[:12000]
-    prompt = f"{EXTRACT_SYSTEM_PROMPT}\n\n招标文件文本：\n{text}"
-    raw = _llm_chat(prompt, timeout=120.0, scene="extract")
-    if not raw:
-        return None
-    arr = parse_llm_array(raw)
-    if arr is None:
-        return None
-    valid_cats = {"qualification", "performance", "finance", "tech", "formal", "score"}
-    valid_natures = {"star", "star_inferred", "normal"}
-    valid_judges = {"boolean", "numeric", "document"}
-    out: list[dict] = []
-    for it in arr if isinstance(arr, list) else []:
-        if not isinstance(it, dict) or not str(it.get("content", "")).strip():
-            continue
-        content = str(it["content"]).strip()
-        # [P12] 前缀还原页码
-        source_page = 0
-        if content.startswith("[P") and "]" in content[:8]:
-            try:
-                source_page = int(content[2 : content.index("]")])
-                content = content[content.index("]") + 1 :].strip()
-            except ValueError:
-                pass
-        out.append(
-            {
-                "content": content,
-                "clause_nature": it.get("clause_nature") if it.get("clause_nature") in valid_natures else "normal",
-                "category": it.get("category") if it.get("category") in valid_cats else "tech",
-                "judge_type": it.get("judge_type") if it.get("judge_type") in valid_judges else "document",
-                "judge_value": str(it.get("judge_value") or ""),
-                "source_page": source_page,
-            }
-        )
-    return out or None
 
 
 # ---------- 1. 文件上传与解析 ----------
@@ -252,146 +173,9 @@ def list_tender_files(project_id: int, user: User = Depends(get_current_user), d
     )
 
 
-# 章节标题：第X章/第X部分，及两类前附表
-CHAPTER_RE = re.compile(r"^第[一二三四五六七八九十百\d]+(?:章|部分)[、.．:：\s]*\S+")
-SPECIAL_CHAPTERS = ("投标人须知前附表", "评标办法前附表")
-
-
-def _quality_path(file_path: str) -> Path:
-    return Path(str(file_path) + ".quality.json")
-
-
-def _write_quality(file_path: str, quality: dict) -> None:
-    try:
-        _quality_path(file_path).write_text(json.dumps(quality, ensure_ascii=False, indent=2), encoding="utf-8")
-    except OSError:
-        pass
-
-
-def _unwrap_imported_text(raw: str) -> tuple[int, str]:
-    """兼容历史导入脚本把 {'page': N, 'text': '...'} 字典写成段落的 DOCX。"""
-    text = raw.strip()
-    if text.startswith("{") and "page" in text[:24] and "text" in text[:60]:
-        try:
-            import ast
-
-            obj = ast.literal_eval(text)
-            if isinstance(obj, dict) and isinstance(obj.get("text"), str):
-                return int(obj.get("page") or 0), obj["text"]
-        except (ValueError, SyntaxError, TypeError):
-            pass
-    return 0, raw
-
-
 @router.post("/files/{file_id}/parse", response_model=ApiResponse)
 def parse_tender_file(file_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     return ApiResponse(data=parse_tender_file_service(file_id, user, db))
-
-
-def parse_tender_file_service(file_id: int, user: User, db: Session) -> dict:
-    """解析文件（API 路由与后台任务共用）。"""
-    tender_file = db.get(TenderFile, file_id)
-    if tender_file is None:
-        raise HTTPException(status_code=404, detail="文件不存在")
-    suffix = Path(tender_file.file_path).suffix.lower()
-    tender_file.parse_status = "parsing"
-    db.commit()
-    db.query(TenderChunk).filter(TenderChunk.file_id == file_id).delete()
-    chunk_count, chars = 0, 0
-    current_chapter = ""
-
-    def add_line(line: str, page_no: int) -> None:
-        nonlocal chunk_count, chars, current_chapter
-        if CHAPTER_RE.match(line):
-            current_chapter = line[:128]
-        else:
-            for special in SPECIAL_CHAPTERS:
-                if line.startswith(special):
-                    current_chapter = special
-                    break
-        db.add(TenderChunk(file_id=file_id, chapter=current_chapter, page_no=page_no, content=line[:2000]))
-        chunk_count += 1
-        chars += len(line)
-
-    try:
-        if suffix == ".docx":
-            from docx import Document
-
-            doc = Document(tender_file.file_path)
-            para_count = 0
-            for p in doc.paragraphs:
-                raw = p.text.strip()
-                if not raw:
-                    continue
-                page_no, text = _unwrap_imported_text(raw)
-                for line in text.splitlines():
-                    line = line.strip()
-                    if line:
-                        add_line(line, page_no)
-                        para_count += 1
-            table_count = 0
-            for table in doc.tables:
-                table_count += 1
-                for row in table.rows:
-                    cells = [c.text.strip() for c in row.cells if c.text.strip()]
-                    if cells:
-                        add_line(" | ".join(cells), 0)
-            quality = {
-                "file_type": "docx",
-                "paragraphs": para_count,
-                "tables": table_count,
-                "chunks": chunk_count,
-                "chars": chars,
-                "note": "Word 无固定页码，chunk.page_no 统一为 0",
-            }
-        else:
-            try:  # 新版 PyMuPDF 用 pymupdf，旧版用 fitz
-                import pymupdf as fitz
-            except ImportError:  # noqa: F401
-                import fitz
-
-            doc = fitz.open(tender_file.file_path)
-            pages, text_pages, scanned_pages = 0, 0, 0
-            for page in doc:
-                pages += 1
-                page_no = page.number + 1
-                text = page.get_text()
-                if len(text.strip()) >= 20:
-                    text_pages += 1
-                else:
-                    scanned_pages += 1
-                for raw_line in text.splitlines():
-                    line = raw_line.strip()
-                    if line:
-                        add_line(line, page_no)
-            doc.close()
-            quality = {
-                "file_type": "pdf",
-                "pages": pages,
-                "text_pages": text_pages,
-                "scanned_pages": scanned_pages,
-                "chunks": chunk_count,
-                "chars": chars,
-                "note": "scanned_pages>0 表示存在无文本层页面，建议 OCR",
-            }
-        tender_file.parse_status = "done"
-        db.commit()
-    except Exception:  # noqa: BLE001
-        db.rollback()
-        tender_file.parse_status = "failed"
-        db.commit()
-        raise HTTPException(status_code=400, detail="文件文本提取失败，请确认格式（PDF/DOCX）")
-
-    _write_quality(tender_file.file_path, quality)
-    write_audit(db, user, "update", "tender_file", f"解析文件 {file_id}，chunk={chunk_count}")
-    from app.integrations.n8n import push_event_async_safe
-
-    push_event_async_safe(
-        db,
-        "parse.completed",
-        {"file_id": file_id, "project_id": tender_file.project_id, "file_name": tender_file.file_name, "chunks": chunk_count},
-    )
-    return {"chunks": chunk_count, "quality": quality}
 
 
 @router.get("/files/{file_id}/quality", response_model=ApiResponse)
@@ -434,175 +218,12 @@ def list_chunks(file_id: int, user: User = Depends(get_current_user), db: Sessio
     )
 
 
-# ---------- 2. 要求抽取（规则版） ----------
-REQ_FEATURE_RE = re.compile(r"须|应|具备|持有|提供|不得|超过|不低于|不少于|至少|★|▲|密封|盖章|份数")
-CATEGORY_RULES = [
-    (r"资质|等级", "qualification"),
-    (r"业绩|合同", "performance"),
-    (r"财务|资本|利润", "finance"),
-    (r"签|盖章|密封|份数", "formal"),
-]
-NUMERIC_RE = re.compile(r"(?:不低于|不少于|不超过|超过|至少)\s*(\d+)|(\d+)\s*(?:个|项|家|份|年)")
-DOCUMENT_RE = re.compile(r"提供|证书|证明|复印件|执照")
-STAR_RE = re.compile(r"★|▲")
-STAR_INFERRED_RE = re.compile(r"实质性|否决|无效标|拒绝")
-
-
-def _star_patterns(rules: dict | None) -> tuple[re.Pattern, re.Pattern]:
-    """由 F16 配置生成星标匹配正则，配置缺失或非法时回退内置规则。"""
-    try:
-        direct = [str(k) for k in (rules or {}).get("direct_keywords") or [] if str(k)]
-        inferred = [str(k) for k in (rules or {}).get("inferred_keywords") or [] if str(k)]
-    except (AttributeError, TypeError):
-        direct, inferred = [], []
-    direct_re = re.compile("|".join(re.escape(k) for k in direct)) if direct else STAR_RE
-    inferred_re = re.compile("|".join(re.escape(k) for k in inferred)) if inferred else STAR_INFERRED_RE
-    return direct_re, inferred_re
-
-
-def _enforce_star_nature(
-    nature: str,
-    content: str,
-    direct_re: re.Pattern = STAR_RE,
-    inferred_re: re.Pattern = STAR_INFERRED_RE,
-) -> str:
-    """★条款双通道：规则关键词命中强制标星，优先级高于 LLM 分类（PRD F4）。"""
-    if direct_re.search(content or ""):
-        return "star"
-    if nature == "normal" and inferred_re.search(content or ""):
-        return "star_inferred"
-    return nature if nature in ("star", "star_inferred", "normal") else "normal"
-
-
-def _classify_line(
-    line: str,
-    direct_re: re.Pattern = STAR_RE,
-    inferred_re: re.Pattern = STAR_INFERRED_RE,
-) -> tuple[str, str, str, str | None, float]:
-    """对单行文本做分类，返回 (category, clause_nature, judge_type, judge_value, confidence)。"""
-    category = "tech"
-    for pattern, cat in CATEGORY_RULES:
-        if re.search(pattern, line):
-            category = cat
-            break
-    if direct_re.search(line):
-        nature = "star"
-    elif inferred_re.search(line):
-        nature = "star_inferred"
-    else:
-        nature = "normal"
-
-    judge_type, judge_value = "boolean", None
-    num_match = NUMERIC_RE.search(line)
-    if num_match:
-        judge_type = "numeric"
-        judge_value = num_match.group(1) or num_match.group(2)
-    elif DOCUMENT_RE.search(line):
-        judge_type = "document"
-
-    confidence = 0.7
-    if nature == "star":
-        confidence += 0.1
-    elif nature == "star_inferred":
-        confidence += 0.05
-    if category != "tech":
-        confidence += 0.05
-    return category, nature, judge_type, judge_value, round(min(confidence, 0.95), 2)
+# ---------- 2. 要求抽取（规则版，服务见 app.services.documents） ----------
 
 
 @router.post("/files/{file_id}/extract", response_model=ApiResponse)
 def extract_requirements(file_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     return ApiResponse(data=extract_requirements_service(file_id, user, db))
-
-
-def extract_requirements_service(file_id: int, user: User, db: Session) -> dict:
-    """抽取要求项（API 路由与后台任务共用）。"""
-    tender_file = db.get(TenderFile, file_id)
-    if tender_file is None:
-        raise HTTPException(status_code=404, detail="文件不存在")
-    project_id = tender_file.project_id
-    chunks = db.query(TenderChunk).filter(TenderChunk.file_id == file_id).order_by(TenderChunk.id).all()
-
-    # 重新抽取：只清掉该文件的旧要求（保留其他文件），并失效依赖旧要求的检查结果
-    db.query(CheckResult).filter(CheckResult.project_id == project_id).delete()
-    db.query(RequirementItem).filter(
-        RequirementItem.project_id == project_id, RequirementItem.file_id == file_id
-    ).delete()
-
-    seen_quotes: set[str] = set()
-    # 编号在项目内延续，避免多文件条目的 R 编号重复
-    seq = 0
-    for (existing_no,) in db.query(RequirementItem.item_no).filter(
-        RequirementItem.project_id == project_id
-    ).all():
-        digits = re.sub(r"\D", "", existing_no or "")
-        if digits:
-            seq = max(seq, int(digits))
-    items: list[RequirementItem] = []
-    mode = "rules"
-    direct_re, inferred_re = _star_patterns(get_config_value(db, "star_rules"))
-
-    # 1) LLM 优先抽取（配置了密钥才启用）
-    llm_items = _llm_extract_requirements(chunks)
-    if llm_items:
-        mode = "llm+rules"
-        for it in llm_items:
-            content = it["content"]
-            if content in seen_quotes:
-                continue
-            seen_quotes.add(content)
-            seq += 1
-            items.append(
-                RequirementItem(
-                    project_id=project_id,
-                    file_id=file_id,
-                    item_no=f"R{seq:03d}",
-                    clause_nature=_enforce_star_nature(it["clause_nature"], content, direct_re, inferred_re),
-                    category=it["category"],
-                    content=content,
-                    source_page=it["source_page"],
-                    source_quote=content,
-                    judge_type=it["judge_type"],
-                    judge_value=it["judge_value"],
-                    confidence=0.9,
-                )
-            )
-
-    # 2) 规则引擎兜底：补 LLM 漏抽的行（按内容包含去重）
-    for chunk in chunks:
-        line = chunk.content.strip()
-        if not line or line in seen_quotes or line == chunk.chapter:
-            continue
-        if not REQ_FEATURE_RE.search(line):
-            continue
-        if any(line in s or s in line for s in seen_quotes):
-            continue
-        seen_quotes.add(line)
-        seq += 1
-        category, nature, judge_type, judge_value, confidence = _classify_line(line, direct_re, inferred_re)
-        items.append(
-            RequirementItem(
-                project_id=project_id,
-                file_id=file_id,
-                item_no=f"R{seq:03d}",
-                clause_nature=nature,
-                category=category,
-                content=line,
-                source_page=chunk.page_no,
-                source_quote=line,
-                judge_type=judge_type,
-                judge_value=judge_value,
-                confidence=confidence,
-            )
-        )
-
-    for item in items:
-        db.add(item)
-    db.commit()
-    _sync_tender_chunks(db, project_id)  # 招标侧切片入向量库（失败静默）
-    _sync_project_tasks(db, project_id)  # 生成"确认抽取要求"待办
-    write_audit(db, user, "create", "requirement_item", f"抽取要求 {seq} 条（mode={mode}，文件 {file_id}）")
-    return {"count": seq, "mode": mode}
 
 
 class RequirementPatch(BaseModel):
@@ -636,6 +257,7 @@ def list_requirements(
                     "source_quote": r.source_quote,
                     "judge_type": r.judge_type,
                     "judge_value": r.judge_value,
+                    "law_citation": r.law_citation,
                     "confidence": r.confidence,
                     "confirmed": r.confirmed,
                 }
@@ -824,6 +446,7 @@ def list_certs(user: User = Depends(get_current_user), db: Session = Depends(get
                 "valid_until": c.valid_until,
                 "file_path": c.file_path,
                 "remark": c.remark,
+                "is_demo": is_demo_record(c.remark, bool(getattr(c, "is_demo", False))),
             }
             for c in certs
         ]
@@ -892,6 +515,7 @@ def list_performances(user: User = Depends(get_current_user), db: Session = Depe
                 "acceptance": p.acceptance,
                 "file_path": p.file_path,
                 "remark": p.remark,
+                "is_demo": is_demo_record(p.remark, bool(getattr(p, "is_demo", False))),
             }
             for p in rows
         ]
@@ -1046,9 +670,14 @@ def _run_check_sync(project_id: int, user: User, db: Session):
     mode = "llm+rules" if llm_verdicts else "rules"
 
     # 引用校验语料（与 LangGraph verify 节点一致）
-    from app.graph.check_pipeline import verify_citation
+    from app.services.check import verify_citation
     from app.models.bidding import TenderChunk
     from app.models.tender import TenderFile
+
+    laws = [
+        {"law_name": law.law_name, "article_no": law.article_no, "content": law.content}
+        for law in db.query(LawDoc).all()
+    ]
 
     file_ids = [f.id for f in db.query(TenderFile).filter(TenderFile.project_id == project_id).all()]
     tender_text = (
@@ -1077,6 +706,7 @@ def _run_check_sync(project_id: int, user: User, db: Session):
             company_corpus,
         )
         verify_warnings += 1 if "missing" in row["verify"].values() else 0
+        verify = row["verify"]
         db.add(
             CheckResult(
                 project_id=project_id,
@@ -1086,6 +716,9 @@ def _run_check_sync(project_id: int, user: User, db: Session):
                 reason=row["reason"],
                 tender_quote=row["tender_quote"],
                 company_evidence=row["company_evidence"],
+                law_citation=_select_law_text(laws, req.category, req.source_quote or req.content),
+                citation_ok=verify.get("tender") == "ok" and verify.get("company") in ("ok", "n/a"),
+                human_confirmed=judge_path == "human",
             )
         )
         summary["total"] += 1
@@ -1239,6 +872,7 @@ def check_report(project_id: int, user: User = Depends(get_current_user), db: Se
     )
     return ApiResponse(
         data={
+            "disclaimer": COMPLIANCE_DISCLAIMER,
             "summary": summary,
             "law_citation": first_citation,
             "citation_stats": {
@@ -1318,7 +952,7 @@ def sign_check_report(
         version=version,
         signed_by=user.username,
         model_name="gateway" if settings.LLM_API_KEY else "rules",
-        summary_json=json.dumps(summary, ensure_ascii=False),
+        summary_json=json.dumps({**summary, "disclaimer": COMPLIANCE_DISCLAIMER}, ensure_ascii=False),
         results_json=json.dumps(
             [
                 {
@@ -1433,16 +1067,11 @@ def _estimate_subjective(item: ScoreItem, db: Session) -> tuple[float, float, st
     return round(ratio * 0.85, 2), ratio, f"规则预估（RAG）：{note}"
 
 
-def _parse_amount_wan(text: str | None) -> float:
-    """把“5000万元 / 1.2亿元 / 5000000元”等表述统一换算为万元（失败返回 0）。"""
-    return parse_amount_wan(text) or 0.0
-
-
 CERT_LEVEL_RANK = {level: idx for idx, level in enumerate(CERT_LEVELS)}
 
 
-def _score_context(db: Session) -> dict:
-    """评分测算所需的企业资料上下文（证书/业绩/财务/人员）。"""
+def _score_context(db: Session, project_id: int | None = None) -> dict:
+    """评分测算所需上下文（企业资料 + 项目预算/已录入报价）。"""
     certs = db.query(CompanyCert).all()
     performances = db.query(CompanyPerformance).all()
     profile = db.query(CompanyProfile).order_by(CompanyProfile.id).first()
@@ -1450,15 +1079,26 @@ def _score_context(db: Session) -> dict:
     valid_levels = [
         c.cert_level for c in certs if not c.valid_until or c.valid_until >= today
     ]
+    budget_wan = None
+    bid_price_wan = None
+    if project_id is not None:
+        project = db.get(TenderProject, project_id)
+        if project is not None:
+            budget_wan = parse_amount_wan(project.budget)
+        price_row = db.query(PrecheckPrice).filter(PrecheckPrice.project_id == project_id).first()
+        if price_row is not None and price_row.amount:
+            bid_price_wan = round(float(price_row.amount) / 10000, 4)
     return {
         "cert_count": len(certs),
         "perf_count": len(performances),
         "staff_cert_count": db.query(CompanyStaffCert).count(),
         "cert_levels": valid_levels,
-        "perf_amounts": [_parse_amount_wan(p.contract_amount) for p in performances],
-        "registered_capital": _parse_amount_wan(profile.registered_capital if profile else ""),
-        "revenue": _parse_amount_wan(profile.revenue_last_year if profile else ""),
-        "total_assets": _parse_amount_wan(profile.total_assets if profile else ""),
+        "perf_amounts": [parse_amount_wan(p.contract_amount) or 0.0 for p in performances],
+        "registered_capital": parse_amount_wan(profile.registered_capital if profile else "") or 0.0,
+        "revenue": parse_amount_wan(profile.revenue_last_year if profile else "") or 0.0,
+        "total_assets": parse_amount_wan(profile.total_assets if profile else "") or 0.0,
+        "budget_wan": budget_wan,
+        "bid_price_wan": bid_price_wan,
     }
 
 
@@ -1511,6 +1151,24 @@ def _calc_score_item(item: ScoreItem, ctx: dict) -> tuple[float, float, str]:
             "total_assets": "总资产",
         }[metric]
         return got, round(item.max_score - got, 2), f"{label} {actual:g} 万 / 阈值 {threshold:g} 万"
+    if metric == "price_score":
+        budget_wan = ctx.get("budget_wan") or 0
+        quote_wan = ctx.get("bid_price_wan")
+        estimate_note = "已录入报价"
+        if not quote_wan:
+            quote_wan = budget_wan
+            estimate_note = "未录入报价，按项目预算上限估算"
+        benchmark_wan = float(rule.get("benchmark_wan") or 0) or budget_wan or quote_wan
+        if not quote_wan or not benchmark_wan:
+            return 0.0, item.max_score, "缺少报价与预算信息，无法测算报价分，请先录入报价"
+        # 低价优先：报价 ≤ 基准价得满分；高于基准价按基准价/报价折算
+        ratio = min(1.0, benchmark_wan / quote_wan)
+        got = round(item.max_score * ratio, 2)
+        note = (
+            f"报价 {quote_wan:g} 万 / 基准价 {benchmark_wan:g} 万（{estimate_note}）"
+            + ("，报价高于基准价按比例折减" if ratio < 1 else "")
+        )
+        return got, round(item.max_score - got, 2), note
     return 0.0, item.max_score, f"客观规则 metric={metric or '缺失'} 暂不支持，按0分计，请人工核算"
 
 
@@ -1528,6 +1186,7 @@ SCORE_EXTRACT_PROMPT = """你是评标办法结构化专家。从招标文件文
    - 注册资本（万元）：{{"metric":"registered_capital","threshold_wan":500}}
    - 上年营收（万元）：{{"metric":"revenue","threshold_wan":2000}}
    - 总资产（万元）：{{"metric":"total_assets","threshold_wan":1000}}
+   - 投标报价（低价优先折算）：{{"metric":"price_score","benchmark_wan":500}}
 3. 其余标 subjective，score_type_extra 写评分标准原文（80字内）；
 4. 只抽评分项，不抽资格要求；没有则返回 {{"model_name":"","items":[]}}。
 
@@ -1648,7 +1307,7 @@ def score_calc(project_id: int, user: User = Depends(get_current_user), db: Sess
     model = db.query(ScoreModel).filter(ScoreModel.project_id == project_id).first()
     if model is None:
         raise HTTPException(status_code=400, detail="请先保存评分模型（PUT score-model）")
-    ctx = _score_context(db)
+    ctx = _score_context(db, project_id)
 
     detail, lost_points = [], []
     total_got, total_min, total_max = 0.0, 0.0, 0.0
@@ -2187,20 +1846,7 @@ def mark_submitted(pid: int, user: User = Depends(get_current_user), db: Session
     return ApiResponse(data={"stage": project.stage})
 
 
-# ---------- 8. 标书草稿与组装 ----------
-DRAFT_PROMPT = """你是投标文件编写专家。请针对下面的招标要求，写一段点对点应答草稿（150~250字）。
-
-要求：
-1. 先确认理解该要求，再说明我方满足情况；
-2. 引用给定【我方证据】，不得编造未提供的材料；
-3. 结尾给出明确承诺（如“完全响应”“按招标文件要求执行”）；
-4. 若判定为 partial（部分符合），改为写一段澄清说明框架，说明已具备什么、缺什么、拟如何补充；
-5. 只输出应答正文，不要标题、不要解释。
-
-【招标要求】{content}
-【判定】{verdict}（{reason}）
-【我方证据】{evidence}
-【可参考历史应答】{asset}"""
+# ---------- 8. 标书草稿与组装（草稿生成服务见 app.services.drafts） ----------
 
 
 class DraftGenerateIn(BaseModel):
@@ -2224,90 +1870,6 @@ def drafts_generate(
         db,
     )
     return ApiResponse(data=data)
-
-
-def drafts_generate_service(
-    pid: int, new_version: bool, model: str, user: User, db: Session
-) -> dict:
-    """生成应答草稿（API 路由与后台任务共用），支持切换 API/微调文风模型（PRD F9）。"""
-    _get_project(db, pid)
-    results = (
-        db.query(CheckResult)
-        .filter(CheckResult.project_id == pid, CheckResult.verdict.in_(["pass", "partial"]))
-        .all()
-    )
-    all_drafts = db.query(BidDraft).filter(BidDraft.project_id == pid).all()
-    existing_req_ids = {d.requirement_id for d in all_drafts if d.requirement_id is not None}
-    latest_version = max((d.version for d in all_drafts), default=0)
-    target_version = latest_version + 1 if new_version else (latest_version or 1)
-    answer_templates = {
-        str(t.get("category")): str(t.get("template") or "")
-        for t in (get_config_value(db, "answer_templates") or [])
-        if isinstance(t, dict) and t.get("category")
-    }
-    created = 0
-    sources: dict[str, int] = {}
-    for r in results:
-        if not new_version and r.requirement_id in existing_req_ids:
-            continue
-        req = db.get(RequirementItem, r.requirement_id)
-        if req is None:
-            continue
-        verdict_text = "已完成满足" if r.verdict == "pass" else "基本满足"
-        template = answer_templates.get(req.category) or "针对贵方第{item_no}项要求：{requirement}。我方{verdict_text}，并承诺按要求执行。"
-        try:
-            content = template.format(item_no=req.item_no, requirement=req.content, verdict_text=verdict_text)
-        except (KeyError, IndexError, ValueError):
-            content = f"针对贵方第{req.item_no}项要求：{req.content}。我方{verdict_text}，并承诺按要求执行。"
-        source = "template"
-        # 资产侧 RAG：检索相似历史应答，命中则复用（PRD F10）
-        from app.rag import query as rag_query
-
-        asset_text = ""
-        asset_hits = rag_query("assets", req.content, n=1, min_similarity=0.4)
-        if asset_hits and asset_hits[0]["metadata"].get("won"):
-            asset_text = f"历史中标应答「{asset_hits[0]['metadata'].get('title', '')}」：{asset_hits[0]['document'][:200]}"
-        if model != "template" and settings.LLM_API_KEY:
-            kwargs: dict = {"timeout": 90.0, "scene": "draft"}
-            if model == "finetune":
-                kwargs["provider"] = "local"
-            elif model == "api":
-                kwargs["provider"] = "api"
-            llm_text = _llm_chat(
-                DRAFT_PROMPT.format(
-                    content=req.content[:500],
-                    verdict=r.verdict,
-                    reason=(r.reason or "")[:100],
-                    evidence=(r.company_evidence or "未提供")[:300],
-                    asset=asset_text or "无",
-                ),
-                **kwargs,
-            )
-            if llm_text and len(llm_text.strip()) >= 20:
-                content = llm_text.strip()
-                source = "finetune" if model == "finetune" else "llm"
-        if source not in ("llm", "finetune"):
-            if asset_text:
-                source = "asset"
-                content += f"\n参考{asset_text}"
-            if r.verdict == "partial":
-                content += f"需澄清说明：{r.reason}，我方将在答疑阶段进一步书面澄清。"
-        db.add(BidDraft(project_id=pid, requirement_id=req.id, content=content, version=target_version, source=source))
-        existing_req_ids.add(r.requirement_id)
-        created += 1
-        sources[source] = sources.get(source, 0) + 1
-    db.commit()
-    write_audit(
-        db, user, "create", "bid_draft",
-        f"项目 {pid} 生成草稿 {created} 段（版本 v{target_version}，模型 {model}）",
-    )
-    return {
-        "created": created,
-        "version": target_version,
-        "new_version": new_version,
-        "model": model,
-        "sources": sources,
-    }
 
 
 def _draft_rows(db: Session, pid: int, version: int | None = None) -> list[BidDraft]:
@@ -2661,6 +2223,7 @@ def _docx_response(project: TenderProject, sections: list[dict], suffix: str = "
         document.add_heading(heading, level=1)
         for paragraph in section.get("paragraphs") or []:
             document.add_paragraph(paragraph)
+    document.add_paragraph(COMPLIANCE_DISCLAIMER)
     buf = io.BytesIO()
     document.save(buf)
     filename = quote(f"{project.name}-投标文件{suffix}.docx")
@@ -2669,6 +2232,18 @@ def _docx_response(project: TenderProject, sections: list[dict], suffix: str = "
         media_type=DOCX_MEDIA_TYPE,
         headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
     )
+
+
+def _draft_model_name(drafts: list[BidDraft]) -> str:
+    """根据草稿来源推断生成模型标识（PRD §11 版本记录生成模型）。"""
+    sources = {d.source for d in drafts}
+    if "finetune" in sources:
+        return "finetune"
+    if "llm" in sources:
+        return "gateway"
+    if "asset" in sources:
+        return "asset"
+    return "template"
 
 
 class BidDocSignIn(BaseModel):
@@ -2691,6 +2266,7 @@ def sign_bid_doc(
         raise HTTPException(status_code=400, detail="暂无可签发的草稿，请先生成应答草稿")
     used_draft_version = max(d.version for d in drafts)
     sections = _assemble_sections(project, drafts, db)
+    model_name = _draft_model_name(drafts)
     latest = db.query(BidDocVersion).filter(BidDocVersion.project_id == pid).order_by(BidDocVersion.version.desc()).first()
     version = (latest.version + 1) if latest else 1
     row = BidDocVersion(
@@ -2699,21 +2275,27 @@ def sign_bid_doc(
         draft_version=used_draft_version,
         status="signed",
         note=(body.note if body else "") or "",
+        model_name=model_name,
         sections_json=json.dumps(sections, ensure_ascii=False),
         created_by=user.username,
     )
     db.add(row)
     db.commit()
-    write_audit(db, user, "create", "bid_doc_version", f"项目 {pid} 签发标书 v{version}（草稿 v{used_draft_version}）")
+    write_audit(
+        db, user, "create", "bid_doc_version",
+        f"项目 {pid} 签发标书 v{version}（草稿 v{used_draft_version}，模型 {model_name}）",
+    )
     return ApiResponse(
         data={
             "id": row.id,
             "version": version,
             "draft_version": used_draft_version,
+            "model_name": model_name,
             "note": row.note,
             "created_by": row.created_by,
             "created_at": row.created_at.isoformat() if row.created_at else None,
             "section_count": len(sections),
+            "disclaimer": COMPLIANCE_DISCLAIMER,
         }
     )
 
@@ -2729,6 +2311,7 @@ def list_bid_doc_versions(pid: int, user: User = Depends(get_current_user), db: 
                 "version": r.version,
                 "draft_version": r.draft_version,
                 "status": r.status,
+                "model_name": r.model_name,
                 "note": r.note,
                 "created_by": r.created_by,
                 "created_at": r.created_at.isoformat() if r.created_at else None,
@@ -2764,6 +2347,8 @@ def preview_bid_doc(
                 "mode": "signed",
                 "version": row.version,
                 "draft_version": row.draft_version,
+                "model_name": row.model_name,
+                "disclaimer": COMPLIANCE_DISCLAIMER,
                 "note": row.note,
                 "pages": len(page_list),
                 "page_list": page_list,
@@ -2783,6 +2368,8 @@ def preview_bid_doc(
         data={
             "mode": "draft",
             "version": max(d.version for d in drafts),
+            "model_name": _draft_model_name(drafts),
+            "disclaimer": COMPLIANCE_DISCLAIMER,
             "pages": len(page_list),
             "page_list": page_list,
             "toc": [
@@ -2902,7 +2489,7 @@ def asset_winrate(user: User = Depends(get_current_user), db: Session = Depends(
     by_industry = _winrate_rows(assets, metas, lambda a, m: m.industry if m else "")
     by_qualification = _winrate_rows(assets, metas, lambda a, m: m.qualification if m else "")
     by_strategy = _winrate_rows(assets, metas, lambda a, m: m.strategy if m else "")
-    by_amount_band = _winrate_rows(assets, metas, lambda a, m: _amount_band(m.amount_wan) if m else "")
+    by_amount_band = _winrate_rows(assets, metas, lambda a, m: amount_band(m.amount_wan) if m else "")
     band_order = {band: idx for idx, band in enumerate(AMOUNT_BAND_LABELS)}
     by_amount_band.sort(key=lambda r: band_order.get(r["key"], 99))
     for rows in (by_industry, by_qualification, by_strategy):
@@ -3167,6 +2754,7 @@ class AwardIn(BaseModel):
     award_date: date | None = None
     region: str = Field(default="", max_length=64)
     industry: str = Field(default="", max_length=64)
+    is_demo: bool = False
 
 
 @router.post("/awards/import", response_model=ApiResponse)
@@ -3183,8 +2771,11 @@ def competitors_summary(user: User = Depends(get_current_user), db: Session = De
     rows = db.query(AwardRecord).all()
     grouped: dict[str, dict] = {}
     for r in rows:
-        entry = grouped.setdefault(r.winner_name, {"winner": r.winner_name, "count": 0, "amounts": []})
+        entry = grouped.setdefault(
+            r.winner_name, {"winner": r.winner_name, "count": 0, "amounts": [], "is_demo": False}
+        )
         entry["count"] += 1
+        entry["is_demo"] = entry["is_demo"] or bool(getattr(r, "is_demo", False))
         if r.amount:
             entry["amounts"].append(r.amount)
     summary_list = sorted(grouped.values(), key=lambda x: x["count"], reverse=True)
@@ -3212,12 +2803,12 @@ def competitors_winrate(user: User = Depends(get_current_user), db: Session = De
         entry = by_industry.setdefault(ind, {"industry": ind, "count": 0, "winners": set(), "amount_sum": 0.0})
         entry["count"] += 1
         entry["winners"].add(r.winner_name)
-        wan = _amount_wan(r.amount or "")
+        wan = parse_amount_wan(r.amount or "")
         if wan is None:
             unknown_amount += 1
         else:
             entry["amount_sum"] += wan
-            label = _amount_band(wan)
+            label = amount_band(wan)
             bands[label]["count"] += 1
             bands[label]["winners"].add(r.winner_name)
             bands[label]["amount_sum"] += wan
@@ -3268,7 +2859,7 @@ def competitors_winrate(user: User = Depends(get_current_user), db: Session = De
 
 
 def _winner_stats(rows: list[AwardRecord]) -> dict:
-    amounts = [w for w in (_amount_wan(r.amount or "") for r in rows) if w is not None]
+    amounts = [w for w in (parse_amount_wan(r.amount or "") for r in rows) if w is not None]
     industries = Counter(r.industry or "未分类" for r in rows)
     regions = Counter(r.region or "未分类" for r in rows)
     return {
@@ -3322,10 +2913,11 @@ def competitor_profile(winner: str, user: User = Depends(get_current_user), db: 
                     "id": r.id,
                     "project_name": r.project_name,
                     "amount": r.amount,
-                    "amount_wan": _amount_wan(r.amount or ""),
+                    "amount_wan": parse_amount_wan(r.amount or ""),
                     "award_date": r.award_date.isoformat() if r.award_date else None,
                     "region": r.region,
                     "industry": r.industry,
+                    "is_demo": bool(getattr(r, "is_demo", False)),
                 }
                 for r in rows
             ],
@@ -3347,7 +2939,7 @@ def project_competitor_brief(project_id: int, user: User = Depends(get_current_u
         grouped.setdefault(r.winner_name, []).append(r)
     peer_winners = []
     for winner, items in grouped.items():
-        amounts = [w for w in (_amount_wan(i.amount or "") for i in items) if w is not None]
+        amounts = [w for w in (parse_amount_wan(i.amount or "") for i in items) if w is not None]
         peer_winners.append(
             {
                 "winner": winner,
@@ -3358,9 +2950,9 @@ def project_competitor_brief(project_id: int, user: User = Depends(get_current_u
     peer_winners.sort(key=lambda x: -x["count"])
     band_counter = Counter()
     for r in peer:
-        wan = _amount_wan(r.amount or "")
+        wan = parse_amount_wan(r.amount or "")
         if wan is not None:
-            band_counter[_amount_band(wan)] += 1
+            band_counter[amount_band(wan)] += 1
     peer_bands = [
         {"band": label, "count": band_counter.get(label, 0)}
         for _, _, label in AMOUNT_BANDS
@@ -3394,6 +2986,7 @@ def project_competitor_brief(project_id: int, user: User = Depends(get_current_u
                     "project_name": r.project_name,
                     "amount": r.amount,
                     "award_date": r.award_date.isoformat() if r.award_date else None,
+                    "is_demo": bool(getattr(r, "is_demo", False)),
                 }
                 for r in same_project
             ],
@@ -3659,10 +3252,6 @@ _AGENT_TOOLS_DOC = """
 """.strip()
 
 
-def _json_object(text: str) -> dict | None:
-    return parse_llm_object(text)
-
-
 def _agent_react_reply(message: str, user: User, db: Session):
     """有界 ReAct：思考 → 调用只读工具 → 观察，最多 3 轮，再汇总回答。
 
@@ -3689,7 +3278,7 @@ def _agent_react_reply(message: str, user: User, db: Session):
             f"已执行：\n{history}"
         )
         raw = _llm_chat(prompt, timeout=60.0, scene="agent")
-        obj = _json_object(raw or "")
+        obj = parse_llm_object(raw or "")
         if obj is None:
             return None
         action = str(obj.get("action") or "").strip()
@@ -3799,85 +3388,6 @@ def agent_stats(user: User = Depends(get_current_user), db: Session = Depends(ge
 
 
 # ---------- 13. 任务 ----------
-def _requirement_task_label(content: str) -> str:
-    """任务标题用的要求摘要：兼容历史导入的 {'page','text'} 文本，优先取要求句。"""
-    _, text = _unwrap_imported_text(content or "")
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
-    for line in lines:
-        if len(line) >= 8 and any(
-            key in line for key in ("须", "应当", "不得", "不低于", "不少于", "至少", "提供", "要求")
-        ):
-            return line[:30]
-    for line in lines:
-        if len(line) >= 4:
-            return line[:30]
-    return (lines[0] if lines else text)[:30]
-
-
-def _sync_project_tasks(db: Session, project_id: int) -> dict:
-    """按项目进度自动生成/更新任务：要求确认、自查缺项补齐、复检通过自动完成。
-
-    人工修改过（manual_override=True）的自动任务不再被自动覆盖。
-    """
-    results = db.query(CheckResult).filter(CheckResult.project_id == project_id).all()
-    reqs = {
-        r.id: r
-        for r in db.query(RequirementItem).filter(RequirementItem.project_id == project_id).all()
-    }
-    tasks = db.query(ProjectTask).filter(ProjectTask.project_id == project_id).all()
-    by_title = {t.title: t for t in tasks}
-    created = updated = 0
-
-    # 基线任务：要求抽取完成后提醒人工确认；自查完成后自动完成
-    if reqs:
-        title = f"确认抽取的要求（{len(reqs)} 条）"
-        task = by_title.get(title)
-        if task is None:
-            task = ProjectTask(
-                project_id=project_id,
-                title=title,
-                status="done" if results else "todo",
-                source="auto",
-            )
-            db.add(task)
-            by_title[title] = task
-            created += 1
-        elif task.source == "auto" and not task.manual_override:
-            want = "done" if results else "todo"
-            if task.status != want:
-                task.status = want
-                updated += 1
-
-    # 自查缺项 → 补齐任务；复检通过 → 自动完成（人工改过的不覆盖）
-    for result in results:
-        req = reqs.get(result.requirement_id)
-        if req is None:
-            continue
-        title = f"补齐：{_requirement_task_label(req.content)}"
-        if len(title) <= len("补齐：") + 2:
-            continue
-        task = by_title.get(title)
-        need_task = result.verdict in ("fail", "insufficient")
-        if task is None:
-            if need_task:
-                task = ProjectTask(project_id=project_id, title=title, status="todo", source="auto")
-                db.add(task)
-                by_title[title] = task
-                created += 1
-            continue
-        if task.source != "auto" or task.manual_override:
-            continue
-        if need_task and task.status == "done":
-            task.status = "todo"
-            updated += 1
-        elif not need_task and task.status != "done":
-            task.status = "done"
-            updated += 1
-
-    db.commit()
-    return {"created": created, "updated": updated}
-
-
 @router.post("/projects/{pid}/tasks/generate", response_model=ApiResponse)
 def tasks_generate(pid: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     _get_project(db, pid)

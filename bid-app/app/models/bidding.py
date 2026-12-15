@@ -39,6 +39,7 @@ class RequirementItem(Base):
     source_quote: Mapped[str] = mapped_column(Text, default="")  # 原文行
     judge_type: Mapped[str] = mapped_column(String(16), default="boolean")  # boolean/numeric/document
     judge_value: Mapped[str | None] = mapped_column(String(255), nullable=True)  # 数值型判定阈值
+    law_citation: Mapped[str] = mapped_column(Text, default="")  # 关联法规（PRD F4 每条落库）
     confidence: Mapped[float] = mapped_column(Float, default=0.8)
     confirmed: Mapped[bool] = mapped_column(default=False, index=True)  # 人工确认
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -55,6 +56,7 @@ class CompanyCert(Base):
     valid_until: Mapped[date | None] = mapped_column(Date, nullable=True)
     file_path: Mapped[str] = mapped_column(String(512), default="")  # 证书扫描件
     remark: Mapped[str] = mapped_column(String(512), default="")
+    is_demo: Mapped[bool] = mapped_column(default=False)  # 演示数据显著标注（PRD §11）
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -70,6 +72,7 @@ class CompanyPerformance(Base):
     acceptance: Mapped[bool] = mapped_column(default=False)  # 是否已验收
     file_path: Mapped[str] = mapped_column(String(512), default="")  # 合同/验收证明
     remark: Mapped[str] = mapped_column(String(512), default="")
+    is_demo: Mapped[bool] = mapped_column(default=False)  # 演示数据显著标注（PRD §11）
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -219,6 +222,7 @@ class BidDocVersion(Base):
     draft_version: Mapped[int] = mapped_column(Integer, default=1)  # 来源草稿版本
     status: Mapped[str] = mapped_column(String(16), default="signed")  # signed
     note: Mapped[str] = mapped_column(String(255), default="")
+    model_name: Mapped[str] = mapped_column(String(128), default="")  # 生成模型标识（PRD §11 版本追溯）
     sections_json: Mapped[str] = mapped_column(Text, default="[]")
     created_by: Mapped[str] = mapped_column(String(64), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
@@ -275,6 +279,7 @@ class AwardRecord(Base):
     award_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     region: Mapped[str] = mapped_column(String(64), default="")
     industry: Mapped[str] = mapped_column(String(64), default="")
+    is_demo: Mapped[bool] = mapped_column(default=False)  # 演示数据显著标注（PRD §11）
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 

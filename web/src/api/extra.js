@@ -1,25 +1,23 @@
-import axios from 'axios'
+import { ElMessage } from 'element-plus'
+import router from '../router'
+import { createApiClient } from './http'
 
-// 供数据中台 /dp 与评测中台 /ev 使用的独立实例（走各自代理前缀）
+// 供数据中台 /dp 与评测中台 /ev 使用的独立实例（走各自代理前缀），与主应用共用鉴权与错误处理
 function make(baseURL) {
-  const inst = axios.create({ baseURL, timeout: 30000 })
-  inst.interceptors.request.use((config) => {
-    const token = localStorage.getItem('token')
-    if (token) config.headers.Authorization = `Bearer ${token}`
-    return config
-  })
-  inst.interceptors.response.use(
-    (resp) => {
-      const body = resp.data
-      if (body && typeof body === 'object' && 'code' in body) {
-        if (body.code !== 0) return Promise.reject(body)
-        return body.data
+  return createApiClient({
+    baseURL,
+    timeout: 30000,
+    onBusinessError: (body) => ElMessage.error(body.message || '请求失败'),
+    onHttpError: (err) => {
+      if (err.response?.status === 401) {
+        localStorage.removeItem('token')
+        router.push('/login')
+        ElMessage.error('登录已过期，请重新登录')
+      } else {
+        ElMessage.error(err.response?.data?.detail || err.message || '网络错误')
       }
-      return body
     },
-    (err) => Promise.reject(err)
-  )
-  return inst
+  })
 }
 
 export const dpRequest = make('/dp')

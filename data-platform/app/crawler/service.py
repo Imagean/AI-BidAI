@@ -5,6 +5,7 @@
 import json
 import logging
 import re
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -22,9 +23,14 @@ settings = get_settings()
 _UNSAFE_NAME_RE = re.compile(r'[\\/:*?"<>|\r\n\t]+')
 
 
+def sanitize_filename(name: str, max_len: int = 100) -> str:
+    """文件名清洗：去除路径与非法字符（上传落盘与附件保存共用）。"""
+    return _UNSAFE_NAME_RE.sub("_", Path(name or "file").name)[:max_len] or "file"
+
+
 def _safe_filename(name: str, url: str) -> str:
     """附件落盘文件名：去掉非法字符，保留后缀；无后缀时从 URL 推断。"""
-    base = _UNSAFE_NAME_RE.sub("_", (name or "").strip())[:80]
+    base = sanitize_filename(name, 80)
     suffix = Path(base).suffix
     if not suffix:
         suffix = Path(url.split("?", 1)[0]).suffix or ".bin"
@@ -58,11 +64,32 @@ class AnnouncementRow(Base):
     created_at: Mapped[object] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
-def _make_session():
-    connect_args = {"check_same_thread": False} if settings.DATABASE_URL.startswith("sqlite") else {}
-    engine = create_engine(settings.DATABASE_URL, connect_args=connect_args, pool_pre_ping=True)
-    Base.metadata.create_all(bind=engine)
-    return sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)()
+_engine = None
+_engine_url = ""
+_SessionLocal = None
+_session_lock = threading.Lock()
+
+
+def make_session():
+    """复用进程级 engine/sessionmaker（按 DATABASE_URL 切换重建）。
+
+    正式环境建表由 bid-app Alembic 迁移负责；仅测试环境自动 create_all。
+    """
+    global _engine, _engine_url, _SessionLocal
+    url = settings.DATABASE_URL
+    with _session_lock:
+        if _engine is None or _engine_url != url:
+            connect_args = {"check_same_thread": False} if url.startswith("sqlite") else {}
+            _engine = create_engine(url, connect_args=connect_args, pool_pre_ping=True)
+            if settings.APP_ENV == "test":
+                Base.metadata.create_all(bind=_engine)
+            _engine_url = url
+            _SessionLocal = sessionmaker(bind=_engine, autoflush=False, expire_on_commit=False)
+    return _SessionLocal()
+
+
+# 兼容历史调用方（内部/测试），新代码统一使用 make_session
+_make_session = make_session
 
 
 def run_crawl(
@@ -94,7 +121,7 @@ def run_crawl(
     max_files_per_item = max(0, min(int(max_files_per_item), 5))
     exclude = [k for k in (exclude_keywords or []) if k]
 
-    db = _make_session()
+    db = make_session()
     try:
         for page in range(1, pages + 1):
             try:

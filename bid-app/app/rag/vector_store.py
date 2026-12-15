@@ -78,7 +78,8 @@ def _get_local_embed_fn():
         try:
             from sentence_transformers import SentenceTransformer
 
-            return STEncodeFunction(SentenceTransformer(model_name))
+            # 本地兜底固定 CPU，避免与本地 LLM 争抢显存
+            return STEncodeFunction(SentenceTransformer(model_name, device="cpu"))
         except Exception as exc:  # noqa: BLE001 模型缺失/下载失败 → 保底
             logger.warning(f"Embedding 模型 {model_name} 加载失败，回退 HashEmbedding: {exc}")
     return HashEmbeddingFunction()

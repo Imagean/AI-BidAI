@@ -152,6 +152,10 @@ async function onDrop(stage) {
   const project = items.value.find((p) => p.id === draggedId.value)
   draggedId.value = null
   if (!project || project.stage === stage) return
+  if (stage === 'ready' || stage === 'submitted') {
+    ElMessage.warning('「待递交/已递交」需在自查页通过废标检查确认与递交门禁流转，不能直接拖拽')
+    return
+  }
   await request.put(`/projects/${project.id}`, { stage })
   project.stage = stage
   ElMessage.success(`「${project.name}」已移动到${stageText(stage)}`)

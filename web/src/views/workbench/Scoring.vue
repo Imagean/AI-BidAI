@@ -32,7 +32,7 @@
         </el-table-column>
         <el-table-column label="规则JSON" min-width="300">
           <template #default="{ row }">
-            <el-input v-model="row.rule_json" type="textarea" :rows="2" placeholder='如 {"keyword":"ISO9001","score":3}' />
+            <el-input v-model="row.rule_json" type="textarea" :rows="2" placeholder='如 {"metric":"performance_count","threshold":3}' />
           </template>
         </el-table-column>
         <el-table-column label="操作" width="80">

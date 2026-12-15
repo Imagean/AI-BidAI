@@ -54,6 +54,12 @@
           <el-table-column prop="cert_name" label="证书名称" min-width="240" show-overflow-tooltip />
           <el-table-column prop="cert_level" label="等级" width="90" />
           <el-table-column prop="valid_until" label="有效期至" width="120" />
+          <el-table-column label="标注" width="100">
+            <template #default="{ row }">
+              <el-tag v-if="row.is_demo" type="warning" size="small">演示数据</el-tag>
+              <span v-else>-</span>
+            </template>
+          </el-table-column>
           <el-table-column prop="remark" label="备注" min-width="140" show-overflow-tooltip />
           <el-table-column label="操作" width="90">
             <template #default="{ row }">
@@ -85,6 +91,12 @@
           </el-table-column>
           <el-table-column label="验收" width="80">
             <template #default="{ row }">{{ row.acceptance ? '已验收' : '未验收' }}</template>
+          </el-table-column>
+          <el-table-column label="标注" width="100">
+            <template #default="{ row }">
+              <el-tag v-if="row.is_demo" type="warning" size="small">演示数据</el-tag>
+              <span v-else>-</span>
+            </template>
           </el-table-column>
           <el-table-column prop="remark" label="备注" min-width="140" show-overflow-tooltip />
           <el-table-column label="操作" width="90">

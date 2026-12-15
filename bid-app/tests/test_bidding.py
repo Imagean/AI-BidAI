@@ -132,12 +132,12 @@ def test_batch_confirm_requirements(pipeline, auth_headers, client):
 
 def test_unwrap_imported_page_text():
     """历史导入脚本把 {'page','text'} 字典写成 Word 段落，解析时应还原页码与正文。"""
-    from app.api.bidding import _unwrap_imported_text
+    from app.core.text import unwrap_imported_text
 
-    page, text = _unwrap_imported_text("{'page': 2, 'text': '第一章\\n投标人须具备一级资质'}")
+    page, text = unwrap_imported_text("{'page': 2, 'text': '第一章\\n投标人须具备一级资质'}")
     assert page == 2
     assert text == "第一章\n投标人须具备一级资质"
-    assert _unwrap_imported_text("普通段落") == (0, "普通段落")
+    assert unwrap_imported_text("普通段落") == (0, "普通段落")
 
 
 def test_quick_review(pipeline, auth_headers, client):
@@ -487,7 +487,7 @@ def test_match_cert_skips_expired():
     """F5：过期证书不参与资质匹配。"""
     from datetime import date, timedelta
 
-    from app.api.bidding import _match_cert
+    from app.services.check import _match_cert
     from app.models.bidding import CompanyCert
 
     req = "投标人须具备建筑业企业资质一级"
@@ -1042,7 +1042,8 @@ def test_numeric_requirement_exact_calc_even_with_llm(pipeline, client, auth_hea
 
 def test_star_rule_enforced_on_llm_extracted_requirement(client, auth_headers, monkeypatch):
     """F4：★条款双通道，LLM 漏标星时规则关键词强制标 star。"""
-    from app.api import bidding
+    from app.core import llm as llm_core
+    from app.services import documents as doc_service
 
     pid = client.post("/api/projects", headers=auth_headers, json={"name": "星标规则测试项目"}).json()["data"]["id"]
     pdf = _make_pdf(["★投标人须具备一级资质", "投标人须提供近三年类似业绩"])
@@ -1057,8 +1058,8 @@ def test_star_rule_enforced_on_llm_extracted_requirement(client, auth_headers, m
         '{"content":"投标人须提供近三年类似业绩","clause_nature":"normal","category":"performance",'
         '"judge_type":"document","judge_value":""}]'
     )
-    monkeypatch.setattr(bidding.settings, "LLM_API_KEY", "test-key")
-    monkeypatch.setattr(bidding, "_llm_chat", lambda *a, **kw: canned)
+    monkeypatch.setattr(doc_service.settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(llm_core, "llm_chat", lambda *a, **kw: canned)
     resp = client.post(f"/api/files/{fid}/extract", headers=auth_headers)
     assert resp.status_code == 200, resp.text
     assert resp.json()["data"]["mode"] == "llm+rules"
@@ -1069,7 +1070,8 @@ def test_star_rule_enforced_on_llm_extracted_requirement(client, auth_headers, m
 
 def test_draft_model_switch_and_finetune_source(pipeline, client, auth_headers, monkeypatch):
     """F9：草稿生成支持切换模板/云端/微调文风模型。"""
-    from app.api import bidding
+    from app.core import llm as llm_core
+    from app.services import drafts as draft_service
 
     pid = pipeline["pid"]
     resp = client.post(
@@ -1088,8 +1090,8 @@ def test_draft_model_switch_and_finetune_source(pipeline, client, auth_headers, 
         seen["scene"], seen["provider"] = scene, provider
         return "我方已充分理解并完全响应招标文件该项要求，具备相应资质与业绩，并承诺按招标文件要求执行。"
 
-    monkeypatch.setattr(bidding.settings, "LLM_API_KEY", "test-key")
-    monkeypatch.setattr(bidding, "_llm_chat", fake_llm_chat)
+    monkeypatch.setattr(draft_service.settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(llm_core, "llm_chat", fake_llm_chat)
     resp = client.post(
         f"/api/projects/{pid}/drafts/generate",
         headers=auth_headers,
@@ -1157,5 +1159,172 @@ def test_format_chapter_assembly_and_pagination(pipeline, client, auth_headers):
     assert len(pages) > 1
     assert any("（续）" in p["title"] for p in pages[1:])
     assert [p["page_no"] for p in pages] == list(range(1, len(pages) + 1))
+
+
+# ---------- 第二轮 code-review 修复回归 ----------
+def test_check_state_declares_transient_fields():
+    from app.graph.check_pipeline import CheckState
+
+    annotations = CheckState.__annotations__
+    assert "precheck_names" in annotations
+    assert "verify_warnings" in annotations
+
+
+def test_compliance_disclaimer_signoff_and_model_trace(pipeline, client, auth_headers):
+    """PRD §11：报告固定免责声明、人工确认签发版本记录确认人与模型标识。"""
+    pid = pipeline["pid"]
+    client.post(f"/api/files/{pipeline['fid']}/extract", headers=auth_headers)
+    run = client.post(f"/api/projects/{pid}/check/run", headers=auth_headers)
+    assert run.status_code == 200, run.text
+
+    report = client.get(f"/api/projects/{pid}/check/report", headers=auth_headers).json()["data"]
+    assert "免责声明" in report["disclaimer"]
+
+    sign = client.post(f"/api/projects/{pid}/check/sign", headers=auth_headers, json={"note": "复核通过"})
+    assert sign.status_code == 200, sign.text
+    signed = sign.json()["data"]
+    assert signed["signed_by"] == "admin"
+    assert signed["model_name"] in ("gateway", "rules")
+    report2 = client.get(f"/api/projects/{pid}/check/report", headers=auth_headers).json()["data"]
+    assert report2["signed"]["version"] == signed["version"]
+    assert report2["signed"]["signed_by"] == "admin"
+
+    versions = client.get(f"/api/projects/{pid}/drafts/versions", headers=auth_headers).json()["data"]
+    assert versions
+    draft_version = versions[0]["version"]
+    preview = client.get(
+        f"/api/projects/{pid}/bid-doc/preview", headers=auth_headers, params={"draft_version": draft_version}
+    ).json()["data"]
+    assert "免责声明" in preview["disclaimer"]
+    assert preview.get("model_name")
+
+    doc_sign = client.post(
+        f"/api/projects/{pid}/bid-doc/sign", headers=auth_headers, json={"draft_version": draft_version, "note": "签发"}
+    )
+    assert doc_sign.status_code == 200, doc_sign.text
+    doc_data = doc_sign.json()["data"]
+    assert doc_data["model_name"]
+    assert "免责声明" in doc_data["disclaimer"]
+    doc_versions = client.get(f"/api/projects/{pid}/bid-doc/versions", headers=auth_headers).json()["data"]
+    assert doc_versions[0]["model_name"] == doc_data["model_name"]
+
+
+def test_project_stage_cannot_bypass_precheck_gate(client, auth_headers):
+    """PRD F8：不能通过更新项目接口直接把阶段改成待递交/已递交。"""
+    pid = client.post("/api/projects", headers=auth_headers, json={"name": "门禁绕过测试"}).json()["data"]["id"]
+    assert client.put(f"/api/projects/{pid}", headers=auth_headers, json={"stage": "ready"}).status_code == 400
+    assert client.put(f"/api/projects/{pid}", headers=auth_headers, json={"stage": "submitted"}).status_code == 400
+    ok = client.put(f"/api/projects/{pid}", headers=auth_headers, json={"name": "门禁绕过测试-改"})
+    assert ok.status_code == 200
+
+
+def test_price_score_metric_uses_quote_and_budget(client, auth_headers):
+    """F7：内置模板 price_score 可计算客观分，不再固定 0 分。"""
+    pid = client.post(
+        "/api/projects", headers=auth_headers, json={"name": "报价评分测试", "budget": "500万元"}
+    ).json()["data"]["id"]
+    save = client.put(
+        f"/api/projects/{pid}/score-model",
+        headers=auth_headers,
+        json={
+            "name": "报价测试模型",
+            "items": [
+                {
+                    "item_name": "投标报价",
+                    "max_score": 30,
+                    "score_type": "objective",
+                    "rule_json": '{"metric":"price_score"}',
+                }
+            ],
+        },
+    )
+    assert save.status_code == 200, save.text
+
+    calc = client.post(f"/api/projects/{pid}/score-calc", headers=auth_headers).json()["data"]
+    assert calc["detail"][0]["got"] == 30.0
+    assert "报价" in calc["detail"][0]["note"]
+
+    # 报价高于预算基准价（600 万 vs 500 万）→ 按基准价/报价折算 30*500/600=25
+    price = client.post(
+        f"/api/projects/{pid}/precheck/price",
+        headers=auth_headers,
+        json={"amount": 6000000, "amount_cn": "陆佰万元整"},
+    )
+    assert price.status_code == 200, price.text
+    calc2 = client.post(f"/api/projects/{pid}/score-calc", headers=auth_headers).json()["data"]
+    assert calc2["detail"][0]["got"] == pytest.approx(25.0)
+    assert "折减" in calc2["detail"][0]["note"]
+
+
+def test_demo_flags_on_cert_performance_and_awards(client, auth_headers):
+    """PRD §11：企业证书/业绩/竞对标演示数据显著标注。"""
+    cert = client.post(
+        "/api/company/certs", headers=auth_headers, json={"cert_name": "演示证书", "cert_level": "一级", "remark": "演示数据"}
+    )
+    assert cert.status_code == 200
+    certs = client.get("/api/company/certs", headers=auth_headers).json()["data"]
+    row = next(c for c in certs if c["id"] == cert.json()["data"]["id"])
+    assert row["is_demo"] is True
+
+    imp = client.post(
+        "/api/awards/import",
+        headers=auth_headers,
+        json=[{"project_name": "演示中标项目", "winner_name": "演示竞对", "amount": "100万元", "is_demo": True}],
+    )
+    assert imp.status_code == 200
+    summary = client.get("/api/competitors/summary", headers=auth_headers).json()["data"]
+    entry = next(c for c in summary["competitors"] if c["winner"] == "演示竞对")
+    assert entry["is_demo"] is True
+
+
+def test_extract_saves_law_citation(pipeline, client, auth_headers):
+    """F4：每条要求落库关联法规。"""
+    pid = pipeline["pid"]
+    client.post(f"/api/files/{pipeline['fid']}/extract", headers=auth_headers)
+    items = client.get(f"/api/projects/{pid}/requirements", headers=auth_headers).json()["data"]["items"]
+    assert items
+    assert any(i["law_citation"] for i in items)
+    assert any(i["category"] == "qualification" and i["law_citation"] for i in items)
+
+
+def test_llm_extract_batches_by_chars(monkeypatch):
+    """F4：LLM 抽取按字符预算分段请求，而非整份一次性截断。"""
+    from types import SimpleNamespace
+
+    from app.core import llm as llm_core
+    from app.services import documents as doc_service
+
+    calls = []
+
+    def fake_llm(prompt, timeout=60.0, scene="default", provider=""):
+        calls.append(prompt)
+        idx = len(calls)
+        return f'[{{"content":"要求条款第{idx}条须提供证明材料","clause_nature":"normal","category":"tech","judge_type":"document","judge_value":""}}]'
+
+    monkeypatch.setattr(doc_service.settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(llm_core, "llm_chat", fake_llm)
+    chunks = [SimpleNamespace(page_no=i, content=("招标要求" * 800)) for i in range(1, 4)]
+    out = doc_service._llm_extract_requirements(chunks)
+    assert len(calls) >= 2
+    assert out and len(out) == len(calls)
+
+
+def test_parse_scanned_page_uses_ocr(client, auth_headers, monkeypatch):
+    """§5.5：扫描页解析接入 OCR 并计入 ocr_pages。"""
+    from app.services import documents as doc_service
+
+    pid = client.post("/api/projects", headers=auth_headers, json={"name": "扫描页OCR测试"}).json()["data"]["id"]
+    pdf = _make_pdf([""])
+    fid = client.post(
+        f"/api/projects/{pid}/files", headers=auth_headers, files={"file": ("scan.pdf", pdf, "application/pdf")}
+    ).json()["data"]["id"]
+    monkeypatch.setattr(doc_service.settings, "TENDER_OCR_ENABLED", True)
+    monkeypatch.setattr(doc_service, "_ocr_pdf_page", lambda page: "投标人须具备一级资质")
+    resp = client.post(f"/api/files/{fid}/parse", headers=auth_headers)
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]
+    assert data["quality"]["ocr_pages"] == 1
+    chunks = client.get(f"/api/files/{fid}/chunks", headers=auth_headers).json()["data"]
+    assert any("一级资质" in c["content"] for c in chunks)
 
 

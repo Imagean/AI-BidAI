@@ -63,14 +63,17 @@ def _percentile(values: list[float], p: float) -> float:
     return ordered[idx]
 
 
-def _save_run(metrics: dict) -> dict:
+def _save_run(metrics: dict, dataset_id: int | None = None) -> dict:
     with SessionLocal() as db:
-        run = EvalRun(dataset_id=None, metrics_json=json.dumps(metrics, ensure_ascii=False))
+        run = EvalRun(dataset_id=dataset_id, metrics_json=json.dumps(metrics, ensure_ascii=False))
         db.add(run)
         db.commit()
         db.refresh(run)
         run_id = run.id
-    return {"code": 0, "message": "ok", "data": {"run_id": run_id, "metrics": metrics}}
+    data = {"run_id": run_id, "metrics": metrics}
+    if dataset_id is not None:
+        data["dataset_id"] = dataset_id
+    return {"code": 0, "message": "ok", "data": data}
 
 
 # ---------- Schemas ----------
@@ -279,11 +282,7 @@ def extract_run(body: ExtractRunRequest):
             "total_expected": total_expected,
             "total_predicted": total_predicted,
         }
-        run = EvalRun(dataset_id=dataset.id, metrics_json=json.dumps(metrics, ensure_ascii=False))
-        db.add(run)
-        db.commit()
-        db.refresh(run)
-        return {"code": 0, "message": "ok", "data": {"run_id": run.id, "dataset_id": dataset.id, "metrics": metrics}}
+    return _save_run(metrics, dataset_id=dataset.id)
 
 
 # ---------- 判定评测 ----------
@@ -297,12 +296,7 @@ def judge_run(body: JudgeRunRequest):
         "agreed": agreed,
         "agreement_rate": _round(agreed / total if total else 0.0),
     }
-    with SessionLocal() as db:
-        run = EvalRun(dataset_id=None, metrics_json=json.dumps(metrics, ensure_ascii=False))
-        db.add(run)
-        db.commit()
-        db.refresh(run)
-        return {"code": 0, "message": "ok", "data": {"run_id": run.id, "metrics": metrics}}
+    return _save_run(metrics)
 
 
 # ---------- Agent 评测 ----------
@@ -321,12 +315,7 @@ def agent_run(body: AgentRunRequest):
         "tool_call_success_rate": _round(inter_sum / used_sum if used_sum else 0.0),
         "tool_coverage_rate": _round(inter_sum / expected_sum if expected_sum else 0.0),
     }
-    with SessionLocal() as db:
-        run = EvalRun(dataset_id=None, metrics_json=json.dumps(metrics, ensure_ascii=False))
-        db.add(run)
-        db.commit()
-        db.refresh(run)
-        return {"code": 0, "message": "ok", "data": {"run_id": run.id, "metrics": metrics}}
+    return _save_run(metrics)
 
 
 # ---------- 商机匹配评测 ----------

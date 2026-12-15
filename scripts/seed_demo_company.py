@@ -17,7 +17,10 @@ os.environ.setdefault("DATABASE_URL", f"sqlite:///{(ROOT / 'bid-app/bid.db').as_
 
 from app.db.session import SessionLocal  # noqa: E402
 from app.models.bidding import (  # noqa: E402
+    AwardRecord,
+    CompanyCert,
     CompanyMaterialFile,
+    CompanyPerformance,
     CompanyProfile,
     CompanyStaffCert,
 )
@@ -50,14 +53,92 @@ MATERIAL_FILES = [
     ("近三个月社保缴纳证明.pdf", "social", "演示占位：180 人参保"),
 ]
 
+DEMO_CERTS = [
+    ("建筑装修装饰工程专业承包一级资质", "一级", date(2027, 12, 31)),
+    ("安全生产许可证", "有效", None),
+]
+
+DEMO_PERFORMANCES = [
+    ("某区实验学校装修工程", "520万元", date(2024, 6, 1), True),
+    ("某酒店翻新改造工程", "310万元", date(2025, 3, 15), True),
+]
+
+DEMO_AWARDS = [
+    ("某区学校装修工程", "江苏XX建设集团", "540万元", date(2025, 5, 20), "江苏", "工程"),
+    ("某商场改造工程", "江苏XX建设集团", "890万元", date(2025, 11, 2), "江苏", "工程"),
+    ("某办公楼装修工程", "浙江YY装饰股份", "460万元", date(2026, 1, 15), "浙江", "工程"),
+]
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="补齐演示企业资料")
     parser.add_argument("--force", action="store_true", help="覆盖企业基本信息")
     args = parser.parse_args()
 
-    created = {"profile": 0, "staff": 0, "material": 0}
+    created = {"profile": 0, "staff": 0, "material": 0, "cert": 0, "performance": 0, "award": 0}
     with SessionLocal() as db:
+        # 企业证书/业绩/竞对中标记录统一标注演示数据（PRD §11）
+        for cert_name, cert_level, valid_until in DEMO_CERTS:
+            certs = db.query(CompanyCert).filter(CompanyCert.cert_name == cert_name).all()
+            if not certs:
+                db.add(
+                    CompanyCert(
+                        cert_name=cert_name,
+                        cert_level=cert_level,
+                        valid_until=valid_until,
+                        remark="演示数据",
+                        is_demo=True,
+                    )
+                )
+                created["cert"] += 1
+            for cert in certs:
+                if not getattr(cert, "is_demo", False):
+                    cert.is_demo = True
+                    cert.remark = cert.remark or "演示数据"
+
+        for project_name, contract_amount, sign_date, acceptance in DEMO_PERFORMANCES:
+            perfs = db.query(CompanyPerformance).filter(CompanyPerformance.project_name == project_name).all()
+            if not perfs:
+                db.add(
+                    CompanyPerformance(
+                        project_name=project_name,
+                        contract_amount=contract_amount,
+                        sign_date=sign_date,
+                        acceptance=acceptance,
+                        remark="演示数据",
+                        is_demo=True,
+                    )
+                )
+                created["performance"] += 1
+            for perf in perfs:
+                if not getattr(perf, "is_demo", False):
+                    perf.is_demo = True
+                    perf.remark = perf.remark or "演示数据"
+
+        for project_name, winner_name, amount, award_date, region, industry in DEMO_AWARDS:
+            awards = (
+                db.query(AwardRecord)
+                .filter(AwardRecord.project_name == project_name, AwardRecord.winner_name == winner_name)
+                .all()
+            )
+            if not awards:
+                db.add(
+                    AwardRecord(
+                        project_name=project_name,
+                        winner_name=winner_name,
+                        amount=amount,
+                        award_date=award_date,
+                        region=region,
+                        industry=industry,
+                        is_demo=True,
+                    )
+                )
+                created["award"] += 1
+            for award in awards:
+                if not getattr(award, "is_demo", False):
+                    award.is_demo = True
+
+        profile = db.query(CompanyProfile).first()
         profile = db.query(CompanyProfile).first()
         if profile is None:
             db.add(CompanyProfile(**PROFILE))
@@ -100,7 +181,8 @@ def main() -> int:
         db.commit()
 
     print(
-        f"企业资料补齐完成：基本信息 +{created['profile']}，人员证书 +{created['staff']}，企业材料 +{created['material']}"
+        "演示资料补齐完成：基本信息 +{profile}，人员证书 +{staff}，企业材料 +{material}，"
+        "证书 +{cert}，业绩 +{performance}，中标记录 +{award}（均已标注演示数据）".format(**created)
     )
     return 0
 

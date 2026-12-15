@@ -37,6 +37,8 @@ class Settings(BaseSettings):
     EMBEDDING_MODEL: str = "BAAI/bge-small-zh-v1.5"
     # 可选：CrossEncoder 重排模型（如 BAAI/bge-reranker-base）；为空时关闭重排
     RERANK_MODEL: str = ""
+    # 扫描版招标文件解析时是否调用 OCR（EasyOCR 不可用时自动跳过）
+    TENDER_OCR_ENABLED: bool = True
     # n8n 自动化（PRD 集成层）：配置 webhook 后推送解析完成/自查完成/截止提醒/周报事件
     N8N_WEBHOOK_URL: str = ""
 

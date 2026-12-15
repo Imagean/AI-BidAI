@@ -12,6 +12,12 @@
         </template>
       </el-table-column>
       <el-table-column prop="count" label="中标次数" width="110" />
+      <el-table-column label="标注" width="100">
+        <template #default="{ row }">
+          <el-tag v-if="row.is_demo" type="warning" size="small">演示数据</el-tag>
+          <span v-else>-</span>
+        </template>
+      </el-table-column>
       <el-table-column label="中标金额" min-width="300">
         <template #default="{ row }">
           <el-tag v-for="(a, i) in row.amounts || []" :key="i" size="small" type="warning" effect="plain" style="margin-right: 6px">{{ a }}</el-tag>
@@ -114,6 +120,12 @@
         <el-table-column prop="amount" label="金额" width="130" />
         <el-table-column prop="industry" label="行业" width="110" />
         <el-table-column prop="region" label="地区" width="100" />
+        <el-table-column label="标注" width="100">
+          <template #default="{ row }">
+            <el-tag v-if="row.is_demo" type="warning" size="small">演示数据</el-tag>
+            <span v-else>-</span>
+          </template>
+        </el-table-column>
         <el-table-column prop="award_date" label="中标日期" width="120" />
       </el-table>
     </div>

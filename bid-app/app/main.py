@@ -149,7 +149,7 @@ def seed_law_docs():
             rows = [LawDoc(law_name=law_name, article_no=article_no, content=content) for law_name, article_no, content in SEED_LAWS]
             db.add_all(rows)
             db.commit()
-            from app.api.bidding import _sync_law_row
+            from app.services.rag_sync import sync_law_row as _sync_law_row
 
             for row in rows:
                 _sync_law_row(row.id, row.law_name, row.article_no, row.content)

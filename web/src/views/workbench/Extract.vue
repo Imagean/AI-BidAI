@@ -118,6 +118,7 @@
           <template #default="{ row }"><el-tag size="small" effect="plain">{{ catText(row.category) }}</el-tag></template>
         </el-table-column>
         <el-table-column prop="content" label="要求内容" min-width="320" show-overflow-tooltip />
+        <el-table-column prop="law_citation" label="关联法规" min-width="160" show-overflow-tooltip />
         <el-table-column prop="source_page" label="来源页" width="80" />
         <el-table-column prop="judge_type" label="判定方式" width="100" />
         <el-table-column label="置信度" width="90">

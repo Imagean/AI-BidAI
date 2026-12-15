@@ -112,12 +112,16 @@ def _judge_requirement(
             if db is not None
             else name in (precheck_names or set())
         )
-        if not exists:
-            if db is not None:
-                db.add(PrecheckItem(project_id=req.project_id, item_name=name, auto_check=True, auto_result="unknown"))
-                db.commit()
-            return "insufficient", "rag", "形式要求已生成废标检查项，请在废标清单中人工核对", ""
-        return "insufficient", "rag", "形式要求已生成废标检查项，请在废标清单中人工核对", ""
+        if not exists and db is not None:
+            db.add(PrecheckItem(project_id=req.project_id, item_name=name, auto_check=True, auto_result="unknown"))
+            db.commit()
+        # 无论预检项是否已存在，形式要求均需人工在废标清单核对
+        reason = (
+            "形式要求已在废标清单中，请人工核对"
+            if exists
+            else "形式要求已生成废标检查项，请在废标清单中人工核对"
+        )
+        return "insufficient", "rag", reason, ""
 
     # RAG 路径：企业材料向量库语义检索（tech 等无精确规则可走的类别）
     from app.rag import query as rag_query
@@ -195,6 +199,31 @@ def _llm_check_verdicts(
     return out
 
 
+def verify_citation(result: dict, tender_text: str, company_corpus: list[str]) -> dict:
+    """双侧引用校验（PRD F6）：招标侧原文回查 + 企业侧材料定位。"""
+    quote_key = (result.get("tender_quote") or "").strip()[:20]
+    tender_ok = bool(quote_key) and quote_key in (tender_text or "")
+
+    evidence = (result.get("company_evidence") or "").strip()
+    if not evidence:
+        company_status = "n/a" if result.get("verdict") in ("fail", "insufficient") else "missing"
+    else:
+        ev_key = evidence[:20]
+        company_status = (
+            "ok" if any(ev_key in c or (c and c in evidence) for c in company_corpus) else "missing"
+        )
+
+    warnings = []
+    if not tender_ok:
+        warnings.append("⚠招标原文引用未回查到")
+    if company_status == "missing":
+        warnings.append("⚠企业证据未定位到材料")
+    if warnings:
+        result["reason"] = f"{result.get('reason', '')}（{'，'.join(warnings)}）"
+    result["verify"] = {"tender": "ok" if tender_ok else "missing", "company": company_status}
+    return result
+
+
 # ---------- 法规引用 ----------
 LAW_CATEGORY_KEYWORDS = {
     "qualification": ["资格", "资质", "许可证"],
@@ -234,11 +263,8 @@ def _rag_law_text(category: str, content: str) -> str:
     return text
 
 
-def _select_law_text(laws: list[dict], category: str, content: str) -> str:
-    """为单条要求匹配最相关法规：优先法规 RAG 检索，失败回退关键词打分。"""
-    rag_text = _rag_law_text(category, content)
-    if rag_text:
-        return rag_text
+def match_law_keyword(laws: list[dict], category: str, content: str) -> str:
+    """按类别关键词 + 内容词为要求匹配最相关法规（确定性，无 RAG 依赖）。"""
     if not laws:
         return ""
     words = list(LAW_CATEGORY_KEYWORDS.get(category, []))
@@ -252,6 +278,14 @@ def _select_law_text(laws: list[dict], category: str, content: str) -> str:
     if best is None:
         return ""
     return f"{best.get('law_name', '')}{best.get('article_no', '')}：{str(best.get('content', ''))[:120]}"
+
+
+def _select_law_text(laws: list[dict], category: str, content: str) -> str:
+    """为单条要求匹配最相关法规：优先法规 RAG 检索，失败回退关键词打分。"""
+    rag_text = _rag_law_text(category, content)
+    if rag_text:
+        return rag_text
+    return match_law_keyword(laws, category, content)
 
 
 def _pick_law(db, category: str, content: str) -> str:

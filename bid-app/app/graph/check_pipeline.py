@@ -13,13 +13,16 @@ checkpoint 采用模块级 MemorySaver（单进程内存），thread_id = check-
 """
 import json
 import operator
+from types import SimpleNamespace
 from typing import Annotated, TypedDict
 
 from langgraph.checkpoint.memory import MemorySaver
 from langgraph.graph import END, StateGraph
 from langgraph.types import Command, Send, interrupt
 
+from app.core.compliance import COMPLIANCE_DISCLAIMER
 from app.core.config import get_settings
+from app.services.check import verify_citation  # noqa: F401 供测试与外部复用
 
 settings = get_settings()
 
@@ -66,6 +69,8 @@ class CheckState(TypedDict, total=False):
     report_version: int
     tender_text: str  # 招标原文全文（引用回查语料）
     company_corpus: list[str]  # 企业材料文本（证据定位语料）
+    precheck_names: list[str]  # prepare 生成的形式要求预检项名称
+    verify_warnings: int  # 引用校验告警数
 
 
 def _req_dict(r) -> dict:
@@ -82,42 +87,15 @@ def _req_dict(r) -> dict:
     }
 
 
-def verify_citation(result: dict, tender_text: str, company_corpus: list[str]) -> dict:
-    """双侧引用校验（PRD F6 引用校验节点）：
-    - 招标侧：tender_quote 前20字能否在招标原文中回查到 → ok / missing
-    - 企业侧：company_evidence 能否在企业材料语料中定位 → ok / missing / n/a（fail/insufficient 无证据属正常）
-    校验失败的项在 reason 追加警示，不计入判定结果修改。
-    """
-    quote_key = (result.get("tender_quote") or "").strip()[:20]
-    tender_ok = bool(quote_key) and quote_key in (tender_text or "")
-
-    evidence = (result.get("company_evidence") or "").strip()
-    if not evidence:
-        company_status = "n/a" if result.get("verdict") in ("fail", "insufficient") else "missing"
-    else:
-        ev_key = evidence[:20]
-        company_status = (
-            "ok" if any(ev_key in c or (c and c in evidence) for c in company_corpus) else "missing"
-        )
-
-    warnings = []
-    if not tender_ok:
-        warnings.append("⚠招标原文引用未回查到")
-    if company_status == "missing":
-        warnings.append("⚠企业证据未定位到材料")
-    if warnings:
-        result["reason"] = f"{result.get('reason', '')}（{'，'.join(warnings)}）"
-    result["verify"] = {"tender": "ok" if tender_ok else "missing", "company": company_status}
-    return result
-
-
 def build_check_graph(db, user_id: int):
     """按请求编译图（db/user 通过闭包注入，state 保持可序列化）。"""
     from app.services.check import (
         _judge_requirement,
         _llm_check_verdicts,
         _select_law_text,
+        verify_citation,
     )
+    from app.services.task_sync import sync_project_tasks
     from app.api.auth import write_audit
     from app.graph import progress
     from app.models.bidding import (
@@ -217,7 +195,7 @@ def build_check_graph(db, user_id: int):
         if not targets or not settings.LLM_API_KEY:
             return {"llm_verdicts": {}, "mode": "rules"}
         verdicts = _llm_check_verdicts(
-            [type("P", (), dict(r))() for r in targets],
+            [SimpleNamespace(**r) for r in targets],
             state.get("certs", []),
             state.get("performances", []),
             state.get("staff_certs", []),
@@ -233,7 +211,7 @@ def build_check_graph(db, user_id: int):
         ]
 
     def judge(payload: dict) -> dict:
-        req = type("P", (), dict(payload["req"]))()
+        req = SimpleNamespace(**payload["req"])
         st = payload["state"]
         certs = st.get("certs", [])
         performances = st.get("performances", [])
@@ -319,9 +297,9 @@ def build_check_graph(db, user_id: int):
         db.commit()
         summary = dict(summary)
         summary["verify_warnings"] = state.get("verify_warnings", 0)
-        from app.api.bidding import _sync_project_tasks
+        from app.services.task_sync import sync_project_tasks
 
-        _sync_project_tasks(db, state["project_id"])
+        sync_project_tasks(db, state["project_id"])
         write_audit(db, user, "run", "check_result",
                     f"项目 {state['project_id']} 符合性自查（{state['mode']}）：{summary}")
         progress.finish(state["project_id"], summary)
@@ -363,7 +341,10 @@ def build_check_graph(db, user_id: int):
                 version=version,
                 signed_by=decision.get("signed_by") or (user.username if user else ""),
                 model_name="gateway" if settings.LLM_API_KEY else "rules",
-                summary_json=json.dumps(state.get("summary", {}), ensure_ascii=False),
+                summary_json=json.dumps(
+                    {**(state.get("summary") or {}), "disclaimer": COMPLIANCE_DISCLAIMER},
+                    ensure_ascii=False,
+                ),
                 results_json=json.dumps(
                     [
                         {

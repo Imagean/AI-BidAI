@@ -149,7 +149,17 @@ def update_project(
     p = db.query(TenderProject).filter(TenderProject.id == project_id).first()
     if p is None:
         raise HTTPException(status_code=404, detail="项目不存在")
-    for k, v in body.model_dump(exclude_none=True).items():
+    patch = body.model_dump(exclude_none=True)
+    new_stage = patch.get("stage")
+    if new_stage and new_stage != p.stage:
+        # PRD F8：待递交/已递交必须经废标检查确认与递交门禁流转，禁止拖拽/直接改 stage 绕过
+        if new_stage == "ready":
+            raise HTTPException(status_code=400, detail="待递交须在自查页完成废标清单确认与递交前检查后流转")
+        if new_stage == "submitted":
+            if p.stage != "ready":
+                raise HTTPException(status_code=400, detail="仅待递交项目可标记已递交，请先通过递交前检查")
+            raise HTTPException(status_code=400, detail="已递交请在自查页通过「标记已递交」流转")
+    for k, v in patch.items():
         setattr(p, k, v)
     db.commit()
     write_audit(db, user, "update", "tender_project", f"更新项目 {p.id}")

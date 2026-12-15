@@ -42,7 +42,8 @@ def _get_local_embedder():
         try:
             from sentence_transformers import SentenceTransformer
 
-            _embed_model = SentenceTransformer(settings.LOCAL_EMBEDDING_MODEL)
+            # Embedding 模型固定 CPU 推理，避免与 8GB 显存上的本地 4bit LLM 争抢 GPU
+            _embed_model = SentenceTransformer(settings.LOCAL_EMBEDDING_MODEL, device="cpu")
         except Exception as exc:  # noqa: BLE001 模型不可用时降级
             logger.warning(f"本地 Embedding 模型加载失败，回退 API/stub: {exc}")
             _embed_failed = True

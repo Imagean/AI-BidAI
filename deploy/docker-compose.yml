@@ -69,6 +69,7 @@ services:
       REDIS_URL: redis://redis:6379/0
       CHROMA_URL: http://chroma:8000
       LLM_GATEWAY_URL: http://model-gateway:8000/llm/chat
+      EMBEDDING_GATEWAY_URL: http://model-gateway:8000/embeddings
       JWT_SECRET: ${JWT_SECRET:?请在 .env 中设置 JWT_SECRET}
       SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:?请在 .env 中设置 SEED_ADMIN_PASSWORD}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080}
@@ -90,6 +91,7 @@ services:
       REDIS_URL: redis://redis:6379/0
       CHROMA_URL: http://chroma:8000
       LLM_GATEWAY_URL: http://model-gateway:8000/llm/chat
+      EMBEDDING_GATEWAY_URL: http://model-gateway:8000/embeddings
       JWT_SECRET: ${JWT_SECRET:?请在 .env 中设置 JWT_SECRET}
       SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:?请在 .env 中设置 SEED_ADMIN_PASSWORD}
       APP_ENV: prod
@@ -132,6 +134,7 @@ services:
       - "8004:8000"
     environment:
       APP_ENV: prod
+      LOCAL_EMBEDDING_MODEL: ${LOCAL_EMBEDDING_MODEL:-BAAI/bge-small-zh-v1.5}
       # LLM API Key 通过 .env 注入，勿提交仓库
       # LLM_API_KEY: ${LLM_API_KEY}
 

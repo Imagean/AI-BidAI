@@ -21,9 +21,9 @@
         <el-button :disabled="!pid || versions.length < 2" @click="openCompare">版本对比</el-button>
         <el-button :disabled="!pid || !versions.length" @click="openPreview()">组装预览</el-button>
         <el-button type="success" :disabled="!pid || !versions.length" @click="openSign">签发版本</el-button>
-        <el-button :disabled="!pid || !versions.length" :loading="exporting" @click="exportDocx()">导出Word</el-button>
+        <el-button :disabled="!pid || !signedVersions.length" :loading="exporting" @click="exportDocx(signedVersions[0].version)">导出已签发Word</el-button>
       </div>
-      <div class="hint">生成新版本会基于当前自查结果重新生成全部应答段落；可切换应答模型（云端 / 微调文风）对比效果；签发后生成不可变快照，供预览与导出。</div>
+      <div class="hint">生成新版本会基于当前自查结果重新生成全部应答段落；可切换应答模型（云端 / 微调文风）对比效果；AI 生成标书须先人工确认签发，导出仅针对已签发版本（签名版本固化确认人与模型标识）。</div>
     </el-card>
 
     <el-card style="margin-top: 12px">

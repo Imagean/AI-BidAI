@@ -45,6 +45,23 @@ def test_gateway_embedding_fallback_to_local(monkeypatch):
     assert len(vectors) == 1 and len(vectors[0]) == 256
 
 
+def test_gateway_embedding_rejects_stub_and_dim_mismatch(monkeypatch):
+    """网关降级 16 维 stub / 维度不一致时不得写入，必须回退本地模型。"""
+    from app.rag import vector_store as vs
+
+    class StubResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"code": 0, "data": {"embeddings": [[0.1] * 16], "dim": 16, "stub": True}}
+
+    monkeypatch.setattr(vs.httpx, "post", lambda *a, **k: StubResp())
+    fn = vs.GatewayEncodeFunction("http://127.0.0.1:8004/embeddings", vs.HashEmbeddingFunction)
+    fallback = fn(["测试文本"])
+    assert len(fallback[0]) == 256
+
+
 def test_vector_store_upsert_query():
     from app.rag import reset_client, upsert, query, COLLECTIONS
 

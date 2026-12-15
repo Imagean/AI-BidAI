@@ -15,10 +15,15 @@ def llm_chat(
     timeout: float = 60.0,
     scene: str = "default",
     provider: str = "",
+    meta: dict | None = None,
 ) -> str | None:
-    """调用 model-gateway 的 LLM 能力；scene 决定 F19 场景路由，provider 可覆盖 api/local。"""
+    """调用 model-gateway 的 LLM 能力；scene 决定 F19 场景路由，provider 可覆盖 api/local。
+
+    - 配置 LLM_API_KEY 或显式指定本地 provider=local 时启用（本地微调模型不依赖云端密钥）；
+    - meta 传入 dict 时回填实际模型标识与是否 stub，便于版本记录生成模型（PRD §11）。
+    """
     settings = get_settings()
-    if not settings.LLM_API_KEY:
+    if not settings.LLM_API_KEY and provider != "local":
         return None
     payload: dict[str, Any] = {"messages": [{"role": "user", "content": prompt}], "scene": scene}
     if provider:
@@ -29,6 +34,9 @@ def llm_chat(
         resp.raise_for_status()
         result = resp.json()
         data = result.get("data") or {}
+        if isinstance(meta, dict):
+            meta["model"] = str(data.get("model") or "")
+            meta["stub"] = bool(data.get("stub"))
         return data.get("content") or None
     except Exception:  # noqa: BLE001 静默回退规则引擎
         logger.warning("LLM gateway 调用失败，回退规则引擎")

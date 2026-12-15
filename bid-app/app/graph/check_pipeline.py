@@ -12,6 +12,7 @@
 checkpoint 采用模块级 MemorySaver（单进程内存），thread_id = check-{project_id}。
 """
 import json
+import logging
 import operator
 from types import SimpleNamespace
 from typing import Annotated, TypedDict
@@ -22,9 +23,14 @@ from langgraph.types import Command, Send, interrupt
 
 from app.core.compliance import COMPLIANCE_DISCLAIMER
 from app.core.config import get_settings
-from app.services.check import verify_citation  # noqa: F401 供测试与外部复用
+from app.services.check import (  # noqa: F401 供测试与外部复用
+    _parse_date_value,
+    formal_precheck_name,
+    verify_citation,
+)
 
 settings = get_settings()
+logger = logging.getLogger(__name__)
 
 checkpointer = MemorySaver()
 
@@ -71,6 +77,8 @@ class CheckState(TypedDict, total=False):
     company_corpus: list[str]  # 企业材料文本（证据定位语料）
     precheck_names: list[str]  # prepare 生成的形式要求预检项名称
     verify_warnings: int  # 引用校验告警数
+    deadline: str  # 项目递交截止日（ISO，用于业绩时效回算）
+    model_name: str  # LLM 实际模型标识（PRD §11）
 
 
 def _req_dict(r) -> dict:
@@ -96,7 +104,7 @@ def build_check_graph(db, user_id: int):
         verify_citation,
     )
     from app.services.task_sync import sync_project_tasks
-    from app.api.auth import write_audit
+    from app.core.audit import write_audit
     from app.graph import progress
     from app.models.bidding import (
         CheckResult,
@@ -113,9 +121,10 @@ def build_check_graph(db, user_id: int):
 
     def prepare(state: CheckState) -> dict:
         from app.models.bidding import LawDoc, PrecheckItem, TenderChunk
-        from app.models.tender import TenderFile
+        from app.models.tender import TenderFile, TenderProject
 
         pid = state["project_id"]
+        project_row = db.get(TenderProject, pid)
         requirements = db.query(RequirementItem).filter(RequirementItem.project_id == pid).all()
         certs = db.query(CompanyCert).all()
         performances = db.query(CompanyPerformance).all()
@@ -141,7 +150,7 @@ def build_check_graph(db, user_id: int):
         precheck_names = {p.item_name for p in db.query(PrecheckItem).filter(PrecheckItem.project_id == pid).all()}
         for r in requirements:
             if r.category == "formal":
-                name = f"响应：{r.content[:60]}"
+                name = formal_precheck_name(r.content)
                 if name not in precheck_names:
                     db.add(PrecheckItem(project_id=pid, item_name=name, auto_check=True, auto_result="unknown"))
                     precheck_names.add(name)
@@ -178,6 +187,7 @@ def build_check_graph(db, user_id: int):
             "profile": profile,
             "laws": laws,
             "precheck_names": sorted(precheck_names),
+            "deadline": project_row.submit_deadline.isoformat() if project_row and project_row.submit_deadline else "",
             "tender_text": tender_text,
             "company_corpus": [f"{c.cert_name} {c.cert_level or ''}" for c in certs]
             + [f"{s.staff_name} {s.cert_name}" for s in staff_certs]
@@ -193,18 +203,27 @@ def build_check_graph(db, user_id: int):
             if r["category"] != "formal" and r.get("judge_type") != "numeric"
         ]
         if not targets or not settings.LLM_API_KEY:
-            return {"llm_verdicts": {}, "mode": "rules"}
+            return {"llm_verdicts": {}, "mode": "rules", "model_name": ""}
+        meta: dict = {}
         verdicts = _llm_check_verdicts(
             [SimpleNamespace(**r) for r in targets],
             state.get("certs", []),
             state.get("performances", []),
             state.get("staff_certs", []),
             state.get("profile"),
+            meta=meta,
         )
-        return {"llm_verdicts": verdicts, "mode": "llm+rules" if verdicts else "rules"}
+        return {
+            "llm_verdicts": verdicts,
+            "mode": "llm+rules" if verdicts else "rules",
+            "model_name": meta.get("model") or ("gateway" if verdicts else ""),
+        }
 
     def fanout(state: CheckState):
-        keys = ("project_id", "llm_verdicts", "certs", "performances", "laws", "precheck_names")
+        keys = (
+            "project_id", "llm_verdicts", "certs", "performances", "laws",
+            "precheck_names", "deadline", "model_name",
+        )
         return [
             Send("judge", {"req": r, "state": {k: state[k] for k in keys if k in state}})
             for r in state["requirements"]
@@ -217,15 +236,21 @@ def build_check_graph(db, user_id: int):
         performances = st.get("performances", [])
         precheck_names = set(st.get("precheck_names", []))
         llm_verdicts = st.get("llm_verdicts", {})
+        judge_type = getattr(req, "judge_type", None)  # 兼容旧 checkpoint 缺失字段
+        as_of = _parse_date_value(st.get("deadline"))
 
         # 数值类要求必须走精确计算路径（PRD F6），formal 走形式检查
-        deterministic = req.category == "formal" or req.judge_type == "numeric"
+        deterministic = req.category == "formal" or judge_type == "numeric"
         if not deterministic and req.id in llm_verdicts:
             v = llm_verdicts[req.id]
             verdict, judge_path = v["verdict"], "llm"
             reason, evidence = v["reason"], v["company_evidence"]
+            model_name = st.get("model_name", "")
         else:
-            verdict, judge_path, reason, evidence = _judge_requirement(req, certs, performances, None, precheck_names)
+            verdict, judge_path, reason, evidence = _judge_requirement(
+                req, certs, performances, None, precheck_names, as_of=as_of
+            )
+            model_name = "rules"
 
         law_citation = _select_law_text(st.get("laws", []), req.category, req.source_quote or req.content)
         project_id = st.get("project_id")
@@ -241,6 +266,7 @@ def build_check_graph(db, user_id: int):
                 "tender_quote": req.source_quote,
                 "company_evidence": evidence,
                 "law_citation": law_citation,
+                "model_name": model_name,
             }
         ]}
 
@@ -290,6 +316,7 @@ def build_check_graph(db, user_id: int):
                     law_citation=r.get("law_citation", ""),
                     citation_ok=verify.get("tender") == "ok" and verify.get("company") in ("ok", "n/a"),
                     human_confirmed=r.get("judge_path") == "human",
+                    model_name=r.get("model_name", ""),
                 )
             )
             summary["total"] += 1
@@ -297,11 +324,20 @@ def build_check_graph(db, user_id: int):
         db.commit()
         summary = dict(summary)
         summary["verify_warnings"] = state.get("verify_warnings", 0)
-        from app.services.task_sync import sync_project_tasks
+        # 结果已提交；后置任务同步/审计失败不应导致 HTTP 回退重跑整个自查（重复写入）
+        try:
+            from app.services.task_sync import sync_project_tasks
 
-        sync_project_tasks(db, state["project_id"])
-        write_audit(db, user, "run", "check_result",
-                    f"项目 {state['project_id']} 符合性自查（{state['mode']}）：{summary}")
+            sync_project_tasks(db, state["project_id"])
+        except Exception as exc:  # noqa: BLE001
+            db.rollback()
+            logger.warning("自查后同步任务失败（不影响已落库结果）: %s", exc)
+        try:
+            write_audit(db, user, "run", "check_result",
+                        f"项目 {state['project_id']} 符合性自查（{state['mode']}）：{summary}")
+        except Exception as exc:  # noqa: BLE001
+            db.rollback()
+            logger.warning("自查审计写入失败（不影响已落库结果）: %s", exc)
         progress.finish(state["project_id"], summary)
         return {"summary": summary}
 
@@ -327,41 +363,50 @@ def build_check_graph(db, user_id: int):
             .order_by(CheckResult.id)
             .all()
         )
-        latest = (
-            db.query(CheckReport)
-            .filter(CheckReport.project_id == state["project_id"])
-            .order_by(CheckReport.version.desc())
-            .first()
-        )
-        version = (latest.version + 1) if latest else 1
+        from app.core.locks import sign_lock
+
         user = db.get(User, state["user_id"])
-        db.add(
-            CheckReport(
-                project_id=state["project_id"],
-                version=version,
-                signed_by=decision.get("signed_by") or (user.username if user else ""),
-                model_name="gateway" if settings.LLM_API_KEY else "rules",
-                summary_json=json.dumps(
-                    {**(state.get("summary") or {}), "disclaimer": COMPLIANCE_DISCLAIMER},
-                    ensure_ascii=False,
-                ),
-                results_json=json.dumps(
-                    [
-                        {
-                            "requirement_id": r.requirement_id,
-                            "verdict": r.verdict,
-                            "judge_path": r.judge_path,
-                            "law_citation": r.law_citation,
-                            "citation_ok": bool(r.citation_ok),
-                        }
-                        for r in rows
-                    ],
-                    ensure_ascii=False,
-                ),
-                note=str(decision.get("note") or "")[:255],
-            )
+        actual_model = (
+            state.get("model_name")
+            or next((r.model_name for r in rows if r.model_name), "")
+            or ("gateway" if settings.LLM_API_KEY else "rules")
         )
-        db.commit()
+        with sign_lock():
+            latest = (
+                db.query(CheckReport)
+                .filter(CheckReport.project_id == state["project_id"])
+                .order_by(CheckReport.version.desc())
+                .first()
+            )
+            version = (latest.version + 1) if latest else 1
+            db.add(
+                CheckReport(
+                    project_id=state["project_id"],
+                    version=version,
+                    signed_by=decision.get("signed_by") or (user.username if user else ""),
+                    model_name=actual_model,
+                    summary_json=json.dumps(
+                        {**(state.get("summary") or {}), "disclaimer": COMPLIANCE_DISCLAIMER},
+                        ensure_ascii=False,
+                    ),
+                    results_json=json.dumps(
+                        [
+                            {
+                                "requirement_id": r.requirement_id,
+                                "verdict": r.verdict,
+                                "judge_path": r.judge_path,
+                                "law_citation": r.law_citation,
+                                "citation_ok": bool(r.citation_ok),
+                                "model_name": r.model_name,
+                            }
+                            for r in rows
+                        ],
+                        ensure_ascii=False,
+                    ),
+                    note=str(decision.get("note") or "")[:255],
+                )
+            )
+            db.commit()
         write_audit(db, user, "sign", "check_report", f"项目 {state['project_id']} 签发自查报告 v{version}")
         return {"signed": True, "report_version": version}
 

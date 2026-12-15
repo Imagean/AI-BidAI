@@ -1,7 +1,7 @@
 """投标智能分析模块模型（解析/抽取/自查/评分/废标/草稿/资产/法规/竞对/任务/配置）。"""
 from datetime import date, datetime
 
-from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import Boolean, Date, DateTime, Float, ForeignKey, Integer, String, Text, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.db.session import Base
@@ -93,6 +93,7 @@ class CheckResult(Base):
     law_citation: Mapped[str] = mapped_column(Text, default="")  # 法规依据
     citation_ok: Mapped[bool] = mapped_column(default=False)  # 双侧引用校验是否通过
     human_confirmed: Mapped[bool] = mapped_column(default=False, index=True)
+    model_name: Mapped[str] = mapped_column(String(128), default="")  # 实际判定模型标识（PRD §11）
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -100,6 +101,7 @@ class CheckReport(Base):
     """符合性自查报告签发记录（PRD F6：报告人工确认签发）。"""
 
     __tablename__ = "check_report"
+    __table_args__ = (UniqueConstraint("project_id", "version", name="uq_check_report_project_version"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     project_id: Mapped[int] = mapped_column(ForeignKey("tender_project.id", ondelete="CASCADE"), index=True)
@@ -207,7 +209,8 @@ class BidDraft(Base):
     requirement_id: Mapped[int | None] = mapped_column(ForeignKey("requirement_item.id", ondelete="SET NULL"), index=True)
     content: Mapped[str] = mapped_column(Text, default="")
     version: Mapped[int] = mapped_column(Integer, default=1)
-    source: Mapped[str] = mapped_column(String(16), default="template")  # template/finetune
+    source: Mapped[str] = mapped_column(String(16), default="template")  # template/llm/asset/finetune
+    model_name: Mapped[str] = mapped_column(String(128), default="")  # 实际生成模型标识
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -215,6 +218,7 @@ class BidDocVersion(Base):
     """标书组装签发版本（F11：签发后固化，供预览/导出/追溯）。"""
 
     __tablename__ = "bid_doc_version"
+    __table_args__ = (UniqueConstraint("project_id", "version", name="uq_bid_doc_version_project_version"),)
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     project_id: Mapped[int] = mapped_column(ForeignKey("tender_project.id", ondelete="CASCADE"), index=True)

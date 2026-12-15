@@ -4,6 +4,7 @@ W3 核心：数据集管理 / 抽取评测（字段级匹配 P/R/F1 + 条款性�
 判定评测（一致率）/ Agent 评测（工具调用成功率 + 任务完成率）/ 历史指标查询。
 统一响应格式：{"code": 0, "message": "ok", "data": ...}
 """
+import hmac
 import json
 import math
 import statistics
@@ -28,7 +29,8 @@ app = FastAPI(title="智标 BidAI - 评测中台", version="0.2.0")
 async def api_key_guard(request: Request, call_next):
     """服务级鉴权：配置 EVAL_API_KEY 后，除健康检查外均需 X-API-Key。"""
     if settings.EVAL_API_KEY and request.url.path not in ("/health", "/docs", "/openapi.json", "/redoc"):
-        if request.headers.get("X-API-Key") != settings.EVAL_API_KEY:
+        provided = request.headers.get("X-API-Key") or ""
+        if not hmac.compare_digest(provided, settings.EVAL_API_KEY):
             return JSONResponse({"code": 401, "message": "unauthorized", "data": None}, status_code=401)
     return await call_next(request)
 

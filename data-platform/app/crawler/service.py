@@ -23,6 +23,12 @@ settings = get_settings()
 _UNSAFE_NAME_RE = re.compile(r'[\\/:*?"<>|\r\n\t]+')
 
 
+def safe_source_url(url: str | None) -> str:
+    """仅允许 http/https 链接（阻断 javascript: 等 XSS 协议）。"""
+    value = (url or "").strip()
+    return value if re.match(r"^https?://", value, re.IGNORECASE) else ""
+
+
 def sanitize_filename(name: str, max_len: int = 100) -> str:
     """文件名清洗：去除路径与非法字符（上传落盘与附件保存共用）。"""
     return _UNSAFE_NAME_RE.sub("_", Path(name or "file").name)[:max_len] or "file"
@@ -134,7 +140,13 @@ def run_crawl(
                 if exclude and any(k in item.title for k in exclude):
                     skipped += 1
                     crawled_items.append(
-                        {"title": item.title, "status": "skipped", "region": item.region, "budget": item.budget, "source_url": item.source_url}
+                        {
+                            "title": item.title,
+                            "status": "skipped",
+                            "region": item.region,
+                            "budget": item.budget,
+                            "source_url": safe_source_url(item.source_url),
+                        }
                     )
                     continue
                 try:
@@ -148,7 +160,7 @@ def run_crawl(
                                 "status": "duplicate",
                                 "region": item.region,
                                 "budget": item.budget,
-                                "source_url": item.source_url,
+                                "source_url": safe_source_url(item.source_url),
                             }
                         )
                         continue
@@ -172,7 +184,7 @@ def run_crawl(
                             "status": "imported",
                             "region": item.region,
                             "budget": item.budget,
-                            "source_url": item.source_url,
+                            "source_url": safe_source_url(item.source_url),
                         }
                     )
                 except Exception as exc:

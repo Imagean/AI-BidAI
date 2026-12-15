@@ -65,7 +65,7 @@ def _ocr_pdf_page(page) -> str:
 
 def parse_tender_file_service(file_id: int, user, db: Session) -> dict:
     """解析招标/答疑文件为章节切片并写入解析质量报告。"""
-    from app.api.auth import write_audit
+    from app.core.audit import write_audit
     from app.integrations.n8n import push_event_async_safe
 
     tender_file = db.get(TenderFile, file_id)
@@ -197,9 +197,8 @@ EXTRACT_SYSTEM_PROMPT = """你是招投标文件分析专家。从给定的招�
 {"content": "要求原文", "clause_nature": "star|star_inferred|normal", "category": "qualification|performance|finance|tech|formal|score", "judge_type": "boolean|numeric|document", "judge_value": "数值阈值或空字符串"}
 规则：带★或明确写"实质性要求"的条款用star；写了"实质性"但无★用star_inferred；数值型阈值（如"不少于3个"）judge_type=numeric且judge_value填数字；形式要求（签字盖章/密封/份数）用formal。"""
 
-# 分段 LLM 抽取参数：按字符预算分批，最多处理前 N 批（超出部分由规则引擎兜底补充）
+# 分段 LLM 抽取参数：按字符预算分批，覆盖整份文件（不再固定截断批数）
 EXTRACT_BATCH_CHARS = 6000
-EXTRACT_MAX_BATCHES = 12
 
 
 def _star_patterns(rules: dict | None) -> tuple[re.Pattern, re.Pattern]:
@@ -315,7 +314,7 @@ def _llm_extract_requirements(chunks) -> list[dict] | None:
 
     out: list[dict] = []
     succeeded = False
-    for batch in batches[:EXTRACT_MAX_BATCHES]:
+    for batch in batches:
         prompt = f"{EXTRACT_SYSTEM_PROMPT}\n\n招标文件文本：\n" + "\n".join(batch)
         raw = llm.llm_chat(prompt, timeout=120.0, scene="extract")
         arr = parse_llm_array(raw)
@@ -331,30 +330,32 @@ def _llm_extract_requirements(chunks) -> list[dict] | None:
 
 def extract_requirements_service(file_id: int, user, db: Session) -> dict:
     """抽取文件要求项并写入要求库（含关联法规与任务同步）。"""
-    from app.api.auth import write_audit
+    from app.core.audit import write_audit
 
     tender_file = db.get(TenderFile, file_id)
     if tender_file is None:
         raise HTTPException(status_code=404, detail="文件不存在")
     project_id = tender_file.project_id
     chunks = db.query(TenderChunk).filter(TenderChunk.file_id == file_id).order_by(TenderChunk.id).all()
-
-    # 重新抽取：只清掉该文件的旧要求（保留其他文件），并失效依赖旧要求的检查结果
-    db.query(CheckResult).filter(CheckResult.project_id == project_id).delete()
-    db.query(RequirementItem).filter(
-        RequirementItem.project_id == project_id, RequirementItem.file_id == file_id
-    ).delete()
+    # 仅删除本文件旧要求及其对应的检查结果（保留其他文件已确认结果）；所有写操作延后到抽取成功后
+    old_req_ids = [
+        rid
+        for (rid,) in db.query(RequirementItem.id)
+        .filter(RequirementItem.project_id == project_id, RequirementItem.file_id == file_id)
+        .all()
+    ]
 
     seen_quotes: set[str] = set()
     # 编号在项目内延续，避免多文件条目的 R 编号重复
     seq = 0
     for (existing_no,) in db.query(RequirementItem.item_no).filter(
-        RequirementItem.project_id == project_id
+        RequirementItem.project_id == project_id,
+        RequirementItem.file_id != file_id,
     ).all():
         digits = re.sub(r"\D", "", existing_no or "")
         if digits:
             seq = max(seq, int(digits))
-    items: list[RequirementItem] = []
+    new_rows: list[dict] = []
     mode = "rules"
     direct_re, inferred_re = _star_patterns(get_config_value(db, "star_rules"))
     laws = [
@@ -373,21 +374,19 @@ def extract_requirements_service(file_id: int, user, db: Session) -> dict:
             seen_quotes.add(content)
             seq += 1
             nature = _enforce_star_nature(it["clause_nature"], content, direct_re, inferred_re)
-            items.append(
-                RequirementItem(
-                    project_id=project_id,
-                    file_id=file_id,
-                    item_no=f"R{seq:03d}",
-                    clause_nature=nature,
-                    category=it["category"],
-                    content=content,
-                    source_page=it["source_page"],
-                    source_quote=content,
-                    judge_type=it["judge_type"],
-                    judge_value=it["judge_value"],
-                    law_citation=match_law_keyword(laws, it["category"], content),
-                    confidence=0.9,
-                )
+            new_rows.append(
+                {
+                    "item_no": f"R{seq:03d}",
+                    "clause_nature": nature,
+                    "category": it["category"],
+                    "content": content,
+                    "source_page": it["source_page"],
+                    "source_quote": content,
+                    "judge_type": it["judge_type"],
+                    "judge_value": it["judge_value"],
+                    "law_citation": match_law_keyword(laws, it["category"], content),
+                    "confidence": 0.9,
+                }
             )
 
     # 2) 规则引擎兜底：补 LLM 漏抽的行（按内容包含去重）
@@ -402,27 +401,39 @@ def extract_requirements_service(file_id: int, user, db: Session) -> dict:
         seen_quotes.add(line)
         seq += 1
         category, nature, judge_type, judge_value, confidence = _classify_line(line, direct_re, inferred_re)
-        items.append(
-            RequirementItem(
-                project_id=project_id,
-                file_id=file_id,
-                item_no=f"R{seq:03d}",
-                clause_nature=nature,
-                category=category,
-                content=line,
-                source_page=chunk.page_no,
-                source_quote=line,
-                judge_type=judge_type,
-                judge_value=judge_value,
-                law_citation=match_law_keyword(laws, category, line),
-                confidence=confidence,
-            )
+        new_rows.append(
+            {
+                "item_no": f"R{seq:03d}",
+                "clause_nature": nature,
+                "category": category,
+                "content": line,
+                "source_page": chunk.page_no,
+                "source_quote": line,
+                "judge_type": judge_type,
+                "judge_value": judge_value,
+                "law_citation": match_law_keyword(laws, category, line),
+                "confidence": confidence,
+            }
         )
 
-    for item in items:
-        db.add(item)
-    db.commit()
+    # 抽取成功后再落库：事务内仅替换本文件要求与对应检查结果
+    try:
+        if old_req_ids:
+            db.query(CheckResult).filter(CheckResult.requirement_id.in_(old_req_ids)).delete(
+                synchronize_session=False
+            )
+            db.query(RequirementItem).filter(RequirementItem.id.in_(old_req_ids)).delete(
+                synchronize_session=False
+            )
+        count_added = 0
+        for row in new_rows:
+            db.add(RequirementItem(project_id=project_id, file_id=file_id, **row))
+            count_added += 1
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
     sync_tender_chunks(db, project_id)  # 招标侧切片入向量库（失败静默）
     sync_project_tasks(db, project_id)  # 生成"确认抽取要求"待办
-    write_audit(db, user, "create", "requirement_item", f"抽取要求 {seq} 条（mode={mode}，文件 {file_id}）")
-    return {"count": seq, "mode": mode}
+    write_audit(db, user, "create", "requirement_item", f"抽取要求 {count_added} 条（mode={mode}，文件 {file_id}）")
+    return {"count": count_added, "mode": mode}

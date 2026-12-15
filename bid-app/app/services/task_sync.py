@@ -56,10 +56,16 @@ def sync_project_tasks(db: Session, project_id: int) -> dict:
         req = reqs.get(result.requirement_id)
         if req is None:
             continue
-        title = f"补齐：{requirement_task_label(req.content)}"
-        if len(title) <= len("补齐：") + 2:
+        label = requirement_task_label(req.content)
+        if len(label) <= 2:
             continue
-        task = by_title.get(title)
+        # 标题包含条目编号/ID，避免两条前缀相同的要求生成同名任务互相覆盖
+        key_prefix = req.item_no or f"#{req.id}"
+        title = f"补齐：{key_prefix} {label[:24]}"
+        legacy_title = f"补齐：{label}"
+        task = by_title.get(title) or by_title.get(legacy_title)
+        if task is not None:
+            by_title[title] = task
         need_task = result.verdict in ("fail", "insufficient")
         if task is None:
             if need_task:

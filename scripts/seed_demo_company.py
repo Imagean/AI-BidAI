@@ -139,7 +139,6 @@ def main() -> int:
                     award.is_demo = True
 
         profile = db.query(CompanyProfile).first()
-        profile = db.query(CompanyProfile).first()
         if profile is None:
             db.add(CompanyProfile(**PROFILE))
             created["profile"] = 1

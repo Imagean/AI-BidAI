@@ -30,6 +30,8 @@ COLLECTIONS = {
 _client = None
 _client_failed_at = 0.0
 _embed_model = None
+_local_embed_model = None
+_embed_dim: int | None = None
 _reranker = None
 _rerank_unavailable = False
 # 并行判定分支会同时首次触发初始化，加锁避免重复加载模型/客户端（可重入：网关回退本地时嵌套调用）
@@ -72,17 +74,25 @@ class STEncodeFunction:
 
 
 def _get_local_embed_fn():
-    """本地兜底：EMBEDDING_MODEL 非空时懒加载 sentence-transformers，失败回退 HashEmbedding。"""
-    model_name = get_settings().EMBEDDING_MODEL
-    if model_name:
-        try:
-            from sentence_transformers import SentenceTransformer
+    """本地兜底：加锁缓存，避免多线程各自加载几百 MB 模型导致内存翻倍。"""
+    global _local_embed_model
+    if _local_embed_model is not None:
+        return _local_embed_model
+    with _INIT_LOCK:
+        if _local_embed_model is not None:
+            return _local_embed_model
+        model_name = get_settings().EMBEDDING_MODEL
+        if model_name:
+            try:
+                from sentence_transformers import SentenceTransformer
 
-            # 本地兜底固定 CPU，避免与本地 LLM 争抢显存
-            return STEncodeFunction(SentenceTransformer(model_name, device="cpu"))
-        except Exception as exc:  # noqa: BLE001 模型缺失/下载失败 → 保底
-            logger.warning(f"Embedding 模型 {model_name} 加载失败，回退 HashEmbedding: {exc}")
-    return HashEmbeddingFunction()
+                # 本地兜底固定 CPU，避免与本地 LLM 争抢显存
+                _local_embed_model = STEncodeFunction(SentenceTransformer(model_name, device="cpu"))
+                return _local_embed_model
+            except Exception as exc:  # noqa: BLE001 模型缺失/下载失败 → 保底
+                logger.warning(f"Embedding 模型 {model_name} 加载失败，回退 HashEmbedding: {exc}")
+        _local_embed_model = HashEmbeddingFunction()
+        return _local_embed_model
 
 
 class GatewayEncodeFunction:
@@ -111,10 +121,19 @@ class GatewayEncodeFunction:
             )
             resp.raise_for_status()
             data = (resp.json().get("data") or {})
+            if data.get("stub"):
+                # 网关降级 stub 是 16 维伪向量，写入 Chroma 会造成向量空间失真，必须回退本地模型
+                raise ValueError("embedding 网关返回 stub 降级向量")
             vectors = data.get("embeddings")
+            dim = int(data.get("dim") or 0)
             if not vectors or len(vectors) != len(input):
                 raise ValueError("embedding 响应长度不匹配")
-            return [[float(x) for x in vec] for vec in vectors]
+            vectors = [[float(x) for x in vec] for vec in vectors]
+            if dim and any(len(vec) != dim for vec in vectors):
+                raise ValueError(f"embedding 维度不一致（声明 {dim}）")
+            if len(vectors[0]) <= 16:
+                raise ValueError(f"embedding 维度异常（{len(vectors[0])}）")
+            return vectors
         except Exception as exc:  # noqa: BLE001 降级到本地
             logger.warning(f"网关 Embedding 调用失败，回退本地 Embedding: {exc}")
             return self._fallback_fn()(input)
@@ -195,10 +214,12 @@ def _sigmoid(value: float) -> float:
 
 def reset_client():
     """测试/重连用：清空缓存的 client、Embedding 与重排模型。"""
-    global _client, _client_failed_at, _embed_model, _reranker, _rerank_unavailable
+    global _client, _client_failed_at, _embed_model, _local_embed_model, _embed_dim, _reranker, _rerank_unavailable
     _client = None
     _client_failed_at = 0.0
     _embed_model = None
+    _local_embed_model = None
+    _embed_dim = None
     _reranker = None
     _rerank_unavailable = False
 

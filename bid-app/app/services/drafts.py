@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 
 from app.core import llm
 from app.core.config import get_settings
+from app.core.locks import draft_version_lock
 from app.core.platform_config import get_config_value
 from app.models.bidding import BidDraft, CheckResult, RequirementItem
 from app.models.tender import TenderProject
@@ -28,8 +29,16 @@ DRAFT_PROMPT = """你是投标文件编写专家。请针对下面的招标要�
 def drafts_generate_service(
     pid: int, new_version: bool, model: str, user, db: Session
 ) -> dict:
+    """按项目串行化版本号计算与落库，避免并发生成撞版本（PRD F11）。"""
+    with draft_version_lock(pid):
+        return _drafts_generate_locked(pid, new_version, model, user, db)
+
+
+def _drafts_generate_locked(
+    pid: int, new_version: bool, model: str, user, db: Session
+) -> dict:
     """生成应答草稿，支持切换模板/云端/微调文风模型（PRD F9）。"""
-    from app.api.auth import write_audit
+    from app.core.audit import write_audit
 
     project = db.get(TenderProject, pid)
     if project is None:
@@ -63,6 +72,8 @@ def drafts_generate_service(
         except (KeyError, IndexError, ValueError):
             content = f"针对贵方第{req.item_no}项要求：{req.content}。我方{verdict_text}，并承诺按要求执行。"
         source = "template"
+        llm_model_name = ""
+        evidence_text = (r.company_evidence or "").strip()
         # 资产侧 RAG：检索相似历史应答，命中则复用（PRD F10）
         from app.rag import query as rag_query
 
@@ -70,12 +81,14 @@ def drafts_generate_service(
         asset_hits = rag_query("assets", req.content, n=1, min_similarity=0.4)
         if asset_hits and asset_hits[0]["metadata"].get("won"):
             asset_text = f"历史中标应答「{asset_hits[0]['metadata'].get('title', '')}」：{asset_hits[0]['document'][:200]}"
-        if model != "template" and settings.LLM_API_KEY:
+        # 本地微调模型不依赖云端 LLM_API_KEY（网关 local provider）
+        if model != "template" and (settings.LLM_API_KEY or model == "finetune"):
             kwargs: dict = {"timeout": 90.0, "scene": "draft"}
             if model == "finetune":
                 kwargs["provider"] = "local"
             elif model == "api":
                 kwargs["provider"] = "api"
+            meta: dict = {}
             llm_text = llm.llm_chat(
                 DRAFT_PROMPT.format(
                     content=req.content[:500],
@@ -84,18 +97,39 @@ def drafts_generate_service(
                     evidence=(r.company_evidence or "未提供")[:300],
                     asset=asset_text or "无",
                 ),
+                meta=meta,
                 **kwargs,
             )
             if llm_text and len(llm_text.strip()) >= 20:
                 content = llm_text.strip()
                 source = "finetune" if model == "finetune" else "llm"
+                llm_model_name = str(meta.get("model") or "")
         if source not in ("llm", "finetune"):
+            if r.verdict == "partial":
+                # 部分符合：给出结构化澄清说明框架，并引用我方已具备证据
+                content = (
+                    "澄清说明框架：\n"
+                    f"1. 已具备：{evidence_text or '企业现有资料'}\n"
+                    f"2. 尚缺/待澄清：{r.reason or '相关证明材料尚需补充'}\n"
+                    "3. 拟补充措施：我方将在答疑/补遗阶段提交上述证明材料并作书面澄清。\n"
+                    f"应答要点：{content}"
+                )
+            elif evidence_text and "我方证据" not in content:
+                content = f"{content}（我方证据：{evidence_text}）"
             if asset_text:
                 source = "asset"
                 content += f"\n参考{asset_text}"
-            if r.verdict == "partial":
-                content += f"需澄清说明：{r.reason}，我方将在答疑阶段进一步书面澄清。"
-        db.add(BidDraft(project_id=pid, requirement_id=req.id, content=content, version=target_version, source=source))
+        record_model = llm_model_name if source in ("llm", "finetune") else source
+        db.add(
+            BidDraft(
+                project_id=pid,
+                requirement_id=req.id,
+                content=content,
+                version=target_version,
+                source=source,
+                model_name=record_model,
+            )
+        )
         existing_req_ids.add(r.requirement_id)
         created += 1
         sources[source] = sources.get(source, 0) + 1

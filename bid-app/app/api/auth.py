@@ -2,27 +2,14 @@
 from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
+from app.core.audit import write_audit  # noqa: F401 兼容历史导入
 from app.core.deps import get_current_user
 from app.core.security import create_access_token, verify_password
 from app.db.session import get_db
-from app.models.user import OperationLog, User
+from app.models.user import User
 from app.schemas.common import ApiResponse, LoginRequest, LoginResponse
 
 router = APIRouter(prefix="/api/auth", tags=["auth"])
-
-
-def write_audit(db: Session, user: User | None, action: str, resource: str, detail: str = "", ip: str = ""):
-    db.add(
-        OperationLog(
-            user_id=user.id if user else None,
-            username=user.username if user else "",
-            action=action,
-            resource=resource,
-            detail=detail,
-            ip=ip,
-        )
-    )
-    db.commit()
 
 
 @router.post("/login", response_model=ApiResponse)

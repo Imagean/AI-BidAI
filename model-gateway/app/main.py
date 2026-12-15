@@ -3,6 +3,7 @@
 W2 核心：LLM 对话路由（API 未配置时回退确定性 stub）/ Embedding 统一接入 / 调用日志与统计。
 统一响应格式：{"code": 0, "message": "ok", "data": ...}
 """
+import hmac
 import logging
 import math
 import threading
@@ -54,7 +55,8 @@ def _get_local_embedder():
 async def api_key_guard(request: Request, call_next):
     """服务级鉴权：配置 GATEWAY_API_KEY 后，除健康检查外均需 X-API-Key。"""
     if settings.GATEWAY_API_KEY and request.url.path not in ("/health", "/docs", "/openapi.json", "/redoc"):
-        if request.headers.get("X-API-Key") != settings.GATEWAY_API_KEY:
+        provided = request.headers.get("X-API-Key") or ""
+        if not hmac.compare_digest(provided, settings.GATEWAY_API_KEY):
             return JSONResponse({"code": 401, "message": "unauthorized", "data": None}, status_code=401)
     return await call_next(request)
 

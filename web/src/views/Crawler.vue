@@ -74,7 +74,7 @@
         </el-table-column>
         <el-table-column label="操作" width="90">
           <template #default="{ row }">
-            <el-link v-if="row.source_url" :href="row.source_url" target="_blank" type="primary">原文</el-link>
+            <el-link v-if="safeHref(row.source_url)" :href="safeHref(row.source_url)" target="_blank" rel="noopener noreferrer" type="primary">原文</el-link>
             <span v-else>-</span>
           </template>
         </el-table-column>
@@ -95,6 +95,8 @@ const result = ref(null)
 const form = reactive({ source: 'ccgp', keyword: '装修', pages: 1, rate: 2, list_url: '' })
 
 const currentSource = computed(() => sources.value.find((s) => s.code === form.source))
+// 仅允许 http/https，阻断 javascript: 等危险协议（同时配合 rel=noopener noreferrer 防 reverse tabnabbing）
+const safeHref = (url) => (/^https?:\/\//i.test(url || '') ? url : '')
 
 // 数据中台直连（与主应用不同端口），开发环境走 vite 代理
 async function loadSources() {

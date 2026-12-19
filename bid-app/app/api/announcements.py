@@ -13,16 +13,18 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font
 from sqlalchemy.orm import Session
 
-from app.api.auth import write_audit
+from app.core.audit import write_audit
 from app.core.config import get_settings
 from app.core.deps import get_current_user
 from app.core.llm import llm_chat, parse_llm_object
+from app.core.ownership import filter_by_owner
 from app.core.platform_config import DEFAULT_CONFIGS, get_config_value
 from app.core.timeutil import local_to_utc
 from app.db.session import get_db
 from app.models.tender import Announcement, BidCalendar, Opportunity, TenderProject
 from app.models.user import User
 from app.schemas.common import ApiResponse
+from app.services.notices import push_notice
 
 router = APIRouter(prefix="/api/announcements", tags=["announcements"])
 
@@ -210,23 +212,33 @@ def convert_to_project(
     if a.match_status == "matched":
         raise HTTPException(status_code=400, detail="该公告已转为项目")
 
+    from app.services.project_meta import extract_project_meta
+
+    meta = extract_project_meta(f"{a.title}\n{a.summary or ''}")
+    deadline = a.deadline
+    if deadline is None and meta.get("submit_deadline"):
+        try:
+            deadline = date.fromisoformat(meta["submit_deadline"])
+        except ValueError:
+            deadline = None
     project = TenderProject(
         name=a.title,
-        tenderer=a.source,
+        tender_no=meta.get("tender_no", ""),
+        tenderer=meta.get("tenderer") or a.source,
         region=a.region,
         industry=a.industry,
-        budget=a.budget,
+        budget=a.budget or meta.get("budget", ""),
         status="following",
-        submit_deadline=a.deadline,
+        submit_deadline=deadline,
         owner_id=user.id,
     )
     db.add(project)
     db.flush()
-    if a.deadline:
+    if deadline:
         events = [
-            ("clarify", f"{a.title} 答疑截止", local_to_utc(a.deadline - timedelta(days=7), time(17, 0))),
-            ("submit", f"{a.title} 递交截止", local_to_utc(a.deadline, time(23, 59))),
-            ("open", f"{a.title} 开标", local_to_utc(a.deadline + timedelta(days=1), time(9, 30))),
+            ("clarify", f"{a.title} 答疑截止", local_to_utc(deadline - timedelta(days=7), time(17, 0))),
+            ("submit", f"{a.title} 递交截止", local_to_utc(deadline, time(23, 59))),
+            ("open", f"{a.title} 开标", local_to_utc(deadline + timedelta(days=1), time(9, 30))),
         ]
         for event_type, event_name, event_time in events:
             db.add(BidCalendar(project_id=project.id, event_type=event_type, event_name=event_name, event_time=event_time))
@@ -234,8 +246,6 @@ def convert_to_project(
     db.add(opportunity)
     a.match_status = "matched"
     db.commit()
-    from app.api.notify import push_notice
-
     push_notice(db, user.id, f"商机已转项目：{project.name}", f"公告「{a.title}」已转为正式招标项目 #{project.id}，请上传招标文件并解析。", "info")
     write_audit(db, user, "convert", "announcement", f"公告「{a.title}」转为项目 {project.id}")
     return ApiResponse(data={"project_id": project.id, "opportunity_id": opportunity.id})
@@ -361,8 +371,8 @@ def run_match(
     if not rows:
         return ApiResponse(data={"matched": 0, "items": []})
     profile = get_config_value(db, "opportunity_profile")
-    certs = db.query(CompanyCert).all()
-    performances = db.query(CompanyPerformance).all()
+    certs = filter_by_owner(db.query(CompanyCert), CompanyCert.owner_id, user).all()
+    performances = filter_by_owner(db.query(CompanyPerformance), CompanyPerformance.owner_id, user).all()
     # 公告间互不依赖，按并发上限调用 LLM；数据库写入统一回主线程提交
     with ThreadPoolExecutor(max_workers=4) as pool:
         items = list(pool.map(lambda a: _match_opportunity(a, certs, performances, profile), rows))

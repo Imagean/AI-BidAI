@@ -47,6 +47,6 @@ def n8n_test(user: User = Depends(get_current_user), db: Session = Depends(get_d
 @router.post("/weekly-report", response_model=ApiResponse)
 def n8n_weekly_report(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """生成并推送周报（项目/要求/自查/任务/未读通知/即将截止）。"""
-    report = build_weekly_report(db)
+    report = build_weekly_report(db, user)
     result = push_event(db, "weekly.report", report)
     return ApiResponse(data={"report": report, "push": result})

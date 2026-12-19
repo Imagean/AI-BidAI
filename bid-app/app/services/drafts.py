@@ -3,10 +3,12 @@ from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 from app.core import llm
+from app.core.audit import write_audit
 from app.core.config import get_settings
 from app.core.locks import draft_version_lock
+from app.core.ownership import filter_by_owner
 from app.core.platform_config import get_config_value
-from app.models.bidding import BidDraft, CheckResult, RequirementItem
+from app.models.bidding import AnswerAsset, BidDraft, CheckResult, RequirementItem
 from app.models.tender import TenderProject
 
 settings = get_settings()
@@ -38,8 +40,6 @@ def _drafts_generate_locked(
     pid: int, new_version: bool, model: str, user, db: Session
 ) -> dict:
     """生成应答草稿，支持切换模板/云端/微调文风模型（PRD F9）。"""
-    from app.core.audit import write_audit
-
     project = db.get(TenderProject, pid)
     if project is None:
         raise HTTPException(status_code=404, detail="项目不存在")
@@ -79,8 +79,19 @@ def _drafts_generate_locked(
 
         asset_text = ""
         asset_hits = rag_query("assets", req.content, n=1, min_similarity=0.4)
-        if asset_hits and asset_hits[0]["metadata"].get("won"):
-            asset_text = f"历史中标应答「{asset_hits[0]['metadata'].get('title', '')}」：{asset_hits[0]['document'][:200]}"
+        if asset_hits:
+            owned_asset = None
+            try:
+                asset_id = int(str(asset_hits[0].get("id") or "").replace("asset-", ""))
+            except (TypeError, ValueError):
+                asset_id = None
+            if asset_id is not None:
+                # 归属隔离：向量集合全局共享，命中后必须回查资产归属，禁止复用他人历史应答
+                owned_asset = filter_by_owner(
+                    db.query(AnswerAsset).filter(AnswerAsset.id == asset_id), AnswerAsset.owner_id, user
+                ).first()
+            if owned_asset is not None and owned_asset.won:
+                asset_text = f"历史中标应答「{owned_asset.title}」：{owned_asset.content[:200]}"
         # 本地微调模型不依赖云端 LLM_API_KEY（网关 local provider）
         if model != "template" and (settings.LLM_API_KEY or model == "finetune"):
             kwargs: dict = {"timeout": 90.0, "scene": "draft"}

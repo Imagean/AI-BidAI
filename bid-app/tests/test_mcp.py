@@ -73,9 +73,21 @@ def test_registry_call_tool_with_audit(client, auth_headers):
         log = db.query(McpToolLog).order_by(McpToolLog.id.desc()).first()
         assert log.tool_name == "mysql.project_stats" and log.success
 
-        # 未注册工具 → ok=False 且不落库成功记录
+        # 未注册工具 → ok=False，但仍逐条写入审计（success=False）
+        before_bad = db.query(McpToolLog).count()
         bad = call_tool(db, 1, "nope.tool", {})
         assert bad["ok"] is False
+        assert db.query(McpToolLog).count() == before_bad + 1
+        bad_log = db.query(McpToolLog).order_by(McpToolLog.id.desc()).first()
+        assert bad_log.tool_name == "nope.tool" and bad_log.success is False
+
+        # 越权 project_id 被租户守卫拒绝，同样写入失败审计
+        before_denied = db.query(McpToolLog).count()
+        denied = call_tool(db, 2, "mysql.latest_check_summary", {"project_id": 99999})
+        assert denied["ok"] is False
+        assert db.query(McpToolLog).count() == before_denied + 1
+        denied_log = db.query(McpToolLog).order_by(McpToolLog.id.desc()).first()
+        assert denied_log.success is False
     finally:
         db.close()
 
@@ -95,3 +107,28 @@ def test_mcp_servers_expose_tools():
     db_tools = asyncio.run(names(db_mcp))
     credit_tools = asyncio.run(names(credit_mcp))
     assert len(fs_tools) == 3 and len(db_tools) == 3 and len(credit_tools) == 1
+
+
+def test_mcp_tool_wrappers_require_owner_scope(client, monkeypatch):
+    """MCP 协议工具包装同样强制归属：未提供 owner_id / MCP_OWNER_ID 时拒绝调用。"""
+    from app.mcp.filesystem_server import tool_list_tender_files, tool_read_text_file
+    from app.mcp.mock_credit_server import tool_query_company_credit
+    from app.mcp.mysql_server import tool_project_stats, tool_query_projects
+
+    monkeypatch.delenv("MCP_OWNER_ID", raising=False)
+    for fn, kwargs in (
+        (tool_query_projects, {}),
+        (tool_project_stats, {}),
+        (tool_list_tender_files, {}),
+        (tool_read_text_file, {"rel_path": "no_such.txt"}),
+        (tool_query_company_credit, {"company_name": "华建集团"}),
+    ):
+        with pytest.raises(ValueError):
+            fn(**kwargs)
+
+    # 显式 owner_id 后可调用（按归属过滤）
+    out = tool_query_projects(owner_id=1, limit=5)
+    assert "projects" in out
+    # 环境变量兜底同样生效
+    monkeypatch.setenv("MCP_OWNER_ID", "1")
+    assert "projects" in tool_project_stats()

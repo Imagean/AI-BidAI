@@ -51,6 +51,7 @@ class CompanyCert(Base):
     __tablename__ = "company_cert"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)  # 归属人；NULL=历史无主共享数据
     cert_name: Mapped[str] = mapped_column(String(255), index=True)
     cert_level: Mapped[str] = mapped_column(String(64), default="")  # 等级：一级/二级/甲级...
     valid_until: Mapped[date | None] = mapped_column(Date, nullable=True)
@@ -66,6 +67,7 @@ class CompanyPerformance(Base):
     __tablename__ = "company_performance"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)  # 归属人；NULL=历史无主共享数据
     project_name: Mapped[str] = mapped_column(String(255), index=True)
     contract_amount: Mapped[str] = mapped_column(String(64), default="")
     sign_date: Mapped[date | None] = mapped_column(Date, nullable=True)
@@ -86,11 +88,13 @@ class CheckResult(Base):
     requirement_id: Mapped[int] = mapped_column(ForeignKey("requirement_item.id"), index=True)
     verdict: Mapped[str] = mapped_column(String(16), default="insufficient", index=True)
     # pass符合 / partial部分符合 / fail不符合 / insufficient资料不足
-    judge_path: Mapped[str] = mapped_column(String(16), default="calc")  # calc规则计算 / rag检索 / human人工
+    judge_path: Mapped[str] = mapped_column(String(16), default="calc")  # calc规则计算 / rag检索 / llm LLM判定 / human人工
     reason: Mapped[str] = mapped_column(Text, default="")
     tender_quote: Mapped[str] = mapped_column(Text, default="")  # 招标文件原文引用
     company_evidence: Mapped[str] = mapped_column(Text, default="")  # 企业资料证据
     law_citation: Mapped[str] = mapped_column(Text, default="")  # 法规依据
+    tender_page: Mapped[int | None] = mapped_column(Integer, nullable=True)  # 招标原文定位页码
+    company_material: Mapped[str] = mapped_column(String(255), default="", server_default="")  # 企业侧证据材料定位
     citation_ok: Mapped[bool] = mapped_column(default=False)  # 双侧引用校验是否通过
     human_confirmed: Mapped[bool] = mapped_column(default=False, index=True)
     model_name: Mapped[str] = mapped_column(String(128), default="")  # 实际判定模型标识（PRD §11）
@@ -238,6 +242,8 @@ class AnswerAsset(Base):
     __tablename__ = "answer_asset"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    # 资产归属用户：新建资产一律落当前用户；NULL 仅表示历史无主资产（普通用户不可见，仅管理员可见/可管理）。
+    owner_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     title: Mapped[str] = mapped_column(String(255), index=True)
     requirement_pattern: Mapped[str] = mapped_column(Text, default="")  # 适配的要求特征
     content: Mapped[str] = mapped_column(Text, default="")
@@ -423,6 +429,7 @@ class CompanyStaffCert(Base):
     __tablename__ = "company_staff_cert"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    owner_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)  # 归属人；NULL=历史无主共享数据
     staff_name: Mapped[str] = mapped_column(String(64), index=True)
     cert_name: Mapped[str] = mapped_column(String(255), index=True)
     cert_no: Mapped[str] = mapped_column(String(128), default="")

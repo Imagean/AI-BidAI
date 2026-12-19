@@ -73,7 +73,10 @@ services:
       JWT_SECRET: ${JWT_SECRET:?请在 .env 中设置 JWT_SECRET}
       SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:?请在 .env 中设置 SEED_ADMIN_PASSWORD}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:8080}
+      STORAGE_DIR: /srv/storage
       APP_ENV: prod
+    volumes:
+      - bid_storage:/srv/storage
     depends_on:
       mysql:
         condition: service_healthy
@@ -94,7 +97,10 @@ services:
       EMBEDDING_GATEWAY_URL: http://model-gateway:8000/embeddings
       JWT_SECRET: ${JWT_SECRET:?请在 .env 中设置 JWT_SECRET}
       SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:?请在 .env 中设置 SEED_ADMIN_PASSWORD}
+      STORAGE_DIR: /srv/storage
       APP_ENV: prod
+    volumes:
+      - bid_storage:/srv/storage
     depends_on:
       mysql:
         condition: service_healthy
@@ -153,3 +159,4 @@ volumes:
   redis_data:
   chroma_data:
   n8n_data:
+  bid_storage:

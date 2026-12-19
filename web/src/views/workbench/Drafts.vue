@@ -143,14 +143,29 @@
           <p v-for="(p, idx) in previewCurrent.paragraphs" :key="idx">{{ p }}</p>
         </div>
         <el-alert
-          v-if="preview.disclaimer"
-          type="info"
+          v-if="preview.readiness && !preview.readiness.ready"
+          type="error"
           :closable="false"
           show-icon
-          title="合规免责声明"
-          :description="preview.disclaimer"
+          title="交付阻断项（须修复后才能签发/导出）"
           style="margin-top: 12px"
-        />
+        >
+          <template #description>
+            <div v-for="(b, i) in preview.readiness.blocking" :key="i" class="rd-line">· [{{ b.code }}] {{ b.message }}</div>
+          </template>
+        </el-alert>
+        <el-alert
+          v-if="preview.readiness && preview.readiness.manual_todo_count"
+          type="warning"
+          :closable="false"
+          show-icon
+          :title="`人工待办：${preview.readiness.manual_todo_count} 处需填写（报价/工期/签章等，AI 不代填）`"
+          style="margin-top: 12px"
+        >
+          <template #description>
+            <div v-for="(m, i) in preview.readiness.manual_todo" :key="i" class="rd-line">· {{ m.message }}</div>
+          </template>
+        </el-alert>
       </div>
     </el-dialog>
 
@@ -233,7 +248,8 @@ const fmtSources = (sources) =>
     .join('、') || '-'
 
 async function loadProjects() {
-  const data = await request.get('/projects', { params: { page_size: 100 } })
+  // 生成草稿基于已抽取的要求：仅显示有招标文档且已抽到要求的项目
+  const data = await request.get('/projects', { params: { page_size: 100, has_tender_doc: true, has_requirements: true } })
   projects.value = data.items
 }
 
@@ -378,14 +394,34 @@ function openSign() {
   signDialog.value = true
 }
 
+async function fetchReadiness(draftVersion = currentVersion.value) {
+  if (!pid.value || !draftVersion) return null
+  return await request.get(`/projects/${pid.value}/bid-doc/readiness`, {
+    params: { draft_version: draftVersion },
+  })
+}
+
 async function confirmSign() {
   signLoading.value = true
   try {
+    // 签发前交付闸门：存在阻断项（空章/含糊占位符/AI 声明/重复段落）则拒绝签发
+    const readiness = await fetchReadiness()
+    if (readiness && !readiness.ready) {
+      const first = readiness.blocking[0]
+      ElMessage.error(
+        `标书存在 ${readiness.blocking_count} 处阻断项，无法签发：${first ? first.message : '请修复后重试'}`
+      )
+      return
+    }
     const data = await request.post(`/projects/${pid.value}/bid-doc/sign`, {
       draft_version: currentVersion.value,
       note: signNote.value,
     })
-    ElMessage.success(`已签发 v${data.version}（来源草稿 v${data.draft_version}，模型 ${MODEL_LABEL[data.model_name] || data.model_name || '-'}）`)
+    const todoCount = data.readiness?.manual_todo_count || 0
+    ElMessage.success(
+      `已签发 v${data.version}（来源草稿 v${data.draft_version}，模型 ${MODEL_LABEL[data.model_name] || data.model_name || '-'}）` +
+        (todoCount ? `；另有 ${todoCount} 处待人工填写（报价/签章等）` : '')
+    )
     signDialog.value = false
     await loadSigned()
   } finally {
@@ -396,6 +432,16 @@ async function confirmSign() {
 async function exportDocx(signedVersion = null) {
   exporting.value = true
   try {
+    // 导出前交付闸门：已签发版本若仍含污染，后端会拦截；前端先给出友好提示
+    if (signedVersion) {
+      const ready = await request.get(`/projects/${pid.value}/bid-doc/readiness`, {
+        params: { signed_version: signedVersion },
+      })
+      if (!ready.ready) {
+        ElMessage.error(`该版本存在 ${ready.blocking_count} 处阻断项，无法导出：${ready.blocking[0]?.message || ''}`)
+        return
+      }
+    }
     const query = signedVersion ? `?signed_version=${signedVersion}` : `?draft_version=${currentVersion.value}`
     const resp = await fetch(`/api/projects/${pid.value}/bid-doc/export${query}`, {
       headers: { Authorization: `Bearer ${localStorage.getItem('token')}` },
@@ -436,4 +482,5 @@ onUnmounted(() => clearInterval(asyncTimer))
 .paper { border: 1px solid #e4e7ed; border-radius: 4px; padding: 32px 40px; min-height: 380px; background: #fff; line-height: 1.9; }
 .paper h2 { font-size: 18px; margin: 0 0 16px; text-align: center; }
 .paper p { margin: 0 0 10px; text-indent: 2em; }
+.rd-line { font-size: 12px; line-height: 1.7; }
 </style>

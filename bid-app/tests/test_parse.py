@@ -78,12 +78,13 @@ def test_extract_score_model_from_tender(client, monkeypatch):
     ).json()["data"]["id"]
     assert client.post(f"/api/files/{file_id}/parse", headers=headers).status_code == 200
 
-    from app.api import bidding
+    from app.core import llm as llm_core
+    from app.core.config import get_settings
 
-    monkeypatch.setattr(bidding.settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(get_settings(), "LLM_API_KEY", "test-key")
     monkeypatch.setattr(
-        bidding,
-        "_llm_chat",
+        llm_core,
+        "llm_chat",
         lambda prompt, timeout=60.0, scene="default": json.dumps(
             {
                 "model_name": "综合评分法",

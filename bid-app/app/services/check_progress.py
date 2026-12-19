@@ -2,12 +2,14 @@
 
 进度写入共享数据库的 check_progress 表，前端轮询 /check/progress 读取；
 逐条判定使用原子 UPDATE 累加，避免并行分支丢更新。
+
+位于 services 层，供 check_engine（服务层）与 graph 编排层共同依赖。
 """
 from datetime import datetime, timezone
 from functools import wraps
 import threading
 
-from sqlalchemy import update
+from sqlalchemy import case, func, update
 
 from app.db.session import SessionLocal
 from app.models.job import CheckProgress
@@ -25,7 +27,7 @@ def _serialized(fn):
     return wrapper
 
 
-STAGE_ORDER = ["prepare", "llm", "judge", "confirm", "verify", "persist", "done"]
+STAGE_ORDER = ["prepare", "llm", "judge", "confirm", "verify", "persist", "sign", "done"]
 VERDICT_FIELDS = {
     "pass": "pass_count",
     "partial": "partial_count",
@@ -36,6 +38,14 @@ VERDICT_FIELDS = {
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _percent_expr(done_after):
+    """按 total 原子计算 percent 的 SQL 表达式（done_after 为 UPDATE 后的 done 表达式）。"""
+    return case(
+        (CheckProgress.total > 0, func.round(done_after * 100.0 / CheckProgress.total, 1)),
+        else_=0.0,
+    )
 
 
 def _row(db, project_id: int) -> CheckProgress | None:
@@ -67,13 +77,19 @@ def start(project_id: int, total: int) -> None:
 @_serialized
 def set_stage(project_id: int, stage: str, status: str = "running") -> None:
     with SessionLocal() as db:
-        if _row(db, project_id) is None:
+        row = _row(db, project_id)
+        if row is None:
             db.add(CheckProgress(project_id=project_id, total=0, stage=stage, status=status, updated_at=_now()))
         else:
+            # percent 与 done/total 在同一条 UPDATE 中原子计算（docs/05 §5.2），不依赖读出的旧值
+            values = {
+                "stage": stage,
+                "status": status,
+                "updated_at": _now(),
+                "percent": _percent_expr(CheckProgress.done),
+            }
             db.execute(
-                update(CheckProgress)
-                .where(CheckProgress.project_id == project_id)
-                .values(stage=stage, status=status, updated_at=_now())
+                update(CheckProgress).where(CheckProgress.project_id == project_id).values(**values)
             )
         db.commit()
 
@@ -84,6 +100,8 @@ def item_done(project_id: int, verdict: str) -> None:
     field = VERDICT_FIELDS.get(verdict)
     if field:
         values[field] = getattr(CheckProgress, field) + 1
+    # 进度百分比与已判条数同步（docs/05 §5.2）：done/total 由数据库表达式原子计算
+    values["percent"] = _percent_expr(CheckProgress.done + 1)
     with SessionLocal() as db:
         db.execute(update(CheckProgress).where(CheckProgress.project_id == project_id).values(**values))
         db.commit()

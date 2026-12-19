@@ -59,6 +59,78 @@ def pipeline(client, auth_headers):
     return state
 
 
+def test_project_list_reports_and_filters_tender_doc(pipeline, auth_headers, client):
+    """项目列表返回招标文档数量，并支持 has_tender_doc 过滤（自查选择器只显示有招标文档的项目）。"""
+    items = client.get(
+        "/api/projects", headers=auth_headers, params={"keyword": "智能分析测试项目", "page_size": 100}
+    ).json()["data"]["items"]
+    target = next(p for p in items if p["id"] == pipeline["pid"])
+    assert target["tender_doc_count"] == 1 and target["file_count"] == 1
+    filtered = client.get(
+        "/api/projects", headers=auth_headers, params={"keyword": "智能分析测试项目", "has_tender_doc": True}
+    ).json()["data"]["items"]
+    assert any(p["id"] == pipeline["pid"] for p in filtered)
+    assert all(p["tender_doc_count"] >= 1 for p in filtered)
+
+
+def test_project_list_has_requirements_filter(client, auth_headers):
+    """自查选择器：has_requirements 只返回已抽取要求的项目，排除「有文档但零要求」。
+
+    截图场景：项目上传了招标文档但要求抽取为空，选进去只会撞「尚无抽取的要求」红字。
+    """
+    from app.db.session import SessionLocal
+    from app.models.bidding import RequirementItem
+    from app.models.tender import TenderFile
+
+    kw = "自查过滤对照项目"
+    with_req = client.post(
+        "/api/projects", headers=auth_headers, json={"name": kw + "有要求"}
+    ).json()["data"]["id"]
+    no_req = client.post(
+        "/api/projects", headers=auth_headers, json={"name": kw + "零要求"}
+    ).json()["data"]["id"]
+
+    # 两个项目都上传招标文档（模拟「有文档」）
+    pdf = _make_pdf(["第一章 投标人须知", "★投标人须具备一级资质"])
+    for pid in (with_req, no_req):
+        resp = client.post(
+            f"/api/projects/{pid}/files",
+            headers=auth_headers,
+            files={"file": ("tender.pdf", pdf, "application/pdf")},
+        )
+        assert resp.status_code == 200, resp.text
+
+    # 只给 with_req 造一条要求条目（no_req 保持零要求）
+    with SessionLocal() as db:
+        db.add(
+            RequirementItem(
+                project_id=with_req,
+                file_id=db.query(TenderFile.id).filter(TenderFile.project_id == with_req).first()[0],
+                content="★投标人须具备一级资质",
+            )
+        )
+        db.commit()
+
+    # 返回体带 requirement_count
+    all_items = client.get(
+        "/api/projects", headers=auth_headers, params={"keyword": kw, "page_size": 100}
+    ).json()["data"]["items"]
+    by_id = {p["id"]: p for p in all_items}
+    assert by_id[with_req]["requirement_count"] == 1
+    assert by_id[no_req]["requirement_count"] == 0
+
+    # has_requirements 过滤：有要求的在、零要求的被排除
+    filtered = client.get(
+        "/api/projects",
+        headers=auth_headers,
+        params={"keyword": kw, "has_tender_doc": True, "has_requirements": True, "page_size": 100},
+    ).json()["data"]["items"]
+    ids = {p["id"] for p in filtered}
+    assert with_req in ids, "已抽取要求的项目应出现在自查选择器"
+    assert no_req not in ids, "有文档但零要求的项目不得出现在自查选择器"
+    assert all(p["requirement_count"] >= 1 for p in filtered)
+
+
 def test_upload_parse_and_chunks(pipeline, auth_headers, client):
     resp = client.get(f"/api/files/{pipeline['fid']}/chunks", headers=auth_headers)
     assert resp.status_code == 200
@@ -130,6 +202,22 @@ def test_batch_confirm_requirements(pipeline, auth_headers, client):
     assert resp.status_code == 400
 
 
+def test_extract_project_meta_from_text():
+    """项目元信息抽取：编号/预算/截止/招标人，且不跨转义换行污染招标人。"""
+    from app.services.project_meta import extract_project_meta
+
+    meta = extract_project_meta(
+        "采购项目编号：GPCGD262202FG351F\n预算金额：1,233,384.00元\n"
+        "采购人：广东省戒毒管理干部学校\n提交投标文件截止时间：2026年12月29日 09时30分"
+    )
+    assert meta["tender_no"] == "GPCGD262202FG351F"
+    assert meta["budget"] == "1,233,384.00元"
+    assert meta["tenderer"] == "广东省戒毒管理干部学校"
+    assert meta["submit_deadline"] == "2026-12-29"
+    polluted = extract_project_meta("采购人：广东省中医院\\n采购代理机构：某公司")
+    assert polluted["tenderer"] == "广东省中医院"
+
+
 def test_unwrap_imported_page_text():
     """历史导入脚本把 {'page','text'} 字典写成 Word 段落，解析时应还原页码与正文。"""
     from app.core.text import unwrap_imported_text
@@ -170,6 +258,7 @@ def test_check_run_report_and_patch(pipeline, auth_headers, client):
     summary = resp.json()["data"]
     summary.pop("mode", None)  # llm+rules 模式标记不计入断言
     summary.pop("verify_warnings", None)  # 引用校验告警计数不计入断言
+    summary.pop("model_name", None)  # 模型标识不计入断言
     assert summary == {"total": 3, "pass": 1, "partial": 1, "fail": 0, "insufficient": 1}
 
     # 报告：含法条引用（法规库 startup 已 seed）
@@ -501,7 +590,7 @@ def test_match_cert_skips_expired():
     """F5：过期证书不参与资质匹配。"""
     from datetime import date, timedelta
 
-    from app.services.check import _match_cert
+    from app.services.check import match_cert
     from app.models.bidding import CompanyCert
 
     req = "投标人须具备建筑业企业资质一级"
@@ -510,21 +599,21 @@ def test_match_cert_skips_expired():
         cert_level="一级",
         valid_until=date.today() - timedelta(days=1),
     )
-    assert _match_cert(req, [expired]) is None
+    assert match_cert(req, [expired]) is None
 
     valid = CompanyCert(
         cert_name="建筑业企业资质证书（一级）",
         cert_level="一级",
         valid_until=date.today() + timedelta(days=30),
     )
-    assert _match_cert(req, [valid]) is valid
+    assert match_cert(req, [valid]) is valid
 
     # LangGraph state 中证书为 dict、valid_until 为 ISO 字符串，同样要过滤过期
-    assert _match_cert(
+    assert match_cert(
         req, [{"cert_name": "建筑业企业资质证书（一级）", "cert_level": "一级", "valid_until": "2999-12-31"}]
     )
     assert (
-        _match_cert(
+        match_cert(
             req, [{"cert_name": "建筑业企业资质证书（一级）", "cert_level": "一级", "valid_until": "2000-01-01"}]
         )
         is None
@@ -539,8 +628,6 @@ def test_bidding_requires_auth(client):
 
 def test_check_llm_path(pipeline, auth_headers, client, monkeypatch):
     """LLM 批量判定路径：mock 网关返回固定JSON，验证 judge_path=llm 且结果被采用。"""
-    from app.api import bidding
-
     canned = (
         '[{"content": "★投标人须具备建筑装修装饰工程专业承包一',  # content 前20字
         '"verdict": "pass", "reason": "LLM判定资质匹配", "company_evidence": "建筑业企业一级资质证书"}]'
@@ -562,15 +649,13 @@ def test_check_llm_path(pipeline, auth_headers, client, monkeypatch):
     # pipeline 夹具只做解析不抽取，这里先抽取再自查
     resp = client.post(f"/api/files/{pipeline['fid']}/extract", headers=auth_headers)
     assert resp.status_code == 200, resp.text
-    # 抽取完成后再启用 LLM 判定桩（graph / services / core 各自的 settings 或函数引用都要打桩）
-    from app.graph import check_pipeline as graph_mod
+    # 抽取完成后再启用 LLM 判定桩（services / core 各自的 settings 或函数引用都要打桩）
+    from app.core.config import get_settings
     from app.services import check as check_service
     from app.core import llm as llm_core
 
-    monkeypatch.setattr(bidding.settings, "LLM_API_KEY", "test-key")
-    monkeypatch.setattr(graph_mod.settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(get_settings(), "LLM_API_KEY", "test-key")
     monkeypatch.setattr(check_service.settings, "LLM_API_KEY", "test-key")
-    monkeypatch.setattr(bidding, "_llm_chat", fake_llm_chat)
     monkeypatch.setattr(llm_core, "llm_chat", fake_llm_chat)
     resp = client.post(f"/api/projects/{pipeline['pid']}/check/run", headers=auth_headers)
     assert resp.status_code == 200, resp.text
@@ -663,7 +748,7 @@ def test_check_signoff_flow(pipeline, client, auth_headers):
 
 def test_verify_citation():
     """引用校验节点：双侧回查命中/告警。"""
-    from app.graph.check_pipeline import verify_citation
+    from app.services.check import verify_citation
 
     tender_text = "★投标人须具备一级资质\n投标文件正本一份副本四份，密封递交"
     corpus = ["建筑业企业一级资质证书 一级", "某办公楼装修工程"]
@@ -874,7 +959,7 @@ def test_asset_winrate_dimensions(client, auth_headers):
 
 def test_amount_to_cn_known_values():
     """F8：金额大写转换与归一化。"""
-    from app.api.bidding import _amount_to_cn, _normalize_cn
+    from app.api.bidding.precheck import _amount_to_cn, _normalize_cn
 
     assert _amount_to_cn(1234.56) == "壹仟贰佰叁拾肆元伍角陆分"
     assert _amount_to_cn(10001) == "壹万零壹元整"
@@ -1013,8 +1098,26 @@ def test_async_check_job(pipeline, client, auth_headers):
     detail = client.get(f"/api/jobs/{job['id']}", headers=auth_headers).json()["data"]
     assert detail["status"] == "success"
     assert detail["result"]["total"] >= 1
+    # 夹具含形式类要求（恒为证据不足）：后台任务不启用 interrupt，应标记 waiting_human
+    assert detail["result"]["insufficient"] > 0
+    assert detail["result"]["waiting_human"] is True
+    progress = client.get(f"/api/projects/{pid}/check/progress", headers=auth_headers).json()["data"]
+    assert progress["status"] == "waiting_human"
+    assert progress["stage"] == "confirm"
+
+    # 人工在明细表逐条裁决后，全部证据不足项清零 → 后台任务进度闭环为 done
+    report = client.get(f"/api/projects/{pid}/check/report", headers=auth_headers).json()["data"]
+    insuff = [i for i in report["items"] if i["verdict"] == "insufficient"]
+    assert insuff
+    for item in insuff:
+        patched = client.patch(
+            f"/api/check/results/{item['id']}", headers=auth_headers, json={"verdict": "pass"}
+        )
+        assert patched.status_code == 200, patched.text
+        assert "人工裁决" in patched.json()["data"]["reason"]
     progress = client.get(f"/api/projects/{pid}/check/progress", headers=auth_headers).json()["data"]
     assert progress["status"] == "done"
+    assert progress["stage"] == "done"
 
 
 # ---------- Code-review 修复回归 ----------
@@ -1022,9 +1125,8 @@ def test_numeric_requirement_exact_calc_even_with_llm(pipeline, client, auth_hea
     """F6：数值类要求不被 LLM 批量判定覆盖，始终走精确计算路径。"""
     import json
 
-    from app.api import bidding
     from app.core import llm as llm_core
-    from app.graph import check_pipeline as graph_mod
+    from app.core.config import get_settings
     from app.services import check as check_service
 
     pid, fid = pipeline["pid"], pipeline["fid"]
@@ -1044,10 +1146,8 @@ def test_numeric_requirement_exact_calc_even_with_llm(pipeline, client, auth_hea
             meta["model"] = "deepseek-chat"
         return canned if "符合性审查专家" in prompt else "[]"
 
-    monkeypatch.setattr(bidding.settings, "LLM_API_KEY", "test-key")
-    monkeypatch.setattr(graph_mod.settings, "LLM_API_KEY", "test-key")
+    monkeypatch.setattr(get_settings(), "LLM_API_KEY", "test-key")
     monkeypatch.setattr(check_service.settings, "LLM_API_KEY", "test-key")
-    monkeypatch.setattr(bidding, "_llm_chat", fake_llm_chat)
     monkeypatch.setattr(llm_core, "llm_chat", fake_llm_chat)
 
     resp = client.post(f"/api/projects/{pid}/check/run", headers=auth_headers)
@@ -1125,7 +1225,7 @@ def test_draft_model_switch_and_finetune_source(pipeline, client, auth_headers, 
 
 def test_format_chapter_assembly_and_pagination(pipeline, client, auth_headers):
     """F11：按招标文件「投标文件格式」章节组装，并返回真实分页 page_list。"""
-    from app.api.bidding import _paginate_sections
+    from app.api.bidding.drafts import _paginate_sections
     from app.db.session import SessionLocal
     from app.models.bidding import BidDraft, CheckResult, RequirementItem
     from app.models.tender import TenderProject
@@ -1363,9 +1463,9 @@ def test_money_parse_compound_range_and_none_band():
 
 def test_upload_security_size_owner_and_prompt_wrapper(client, auth_headers, monkeypatch):
     """附件上传：大小限制、id 绑定用户、不可信资料包裹防 prompt injection。"""
-    from app.api import bidding
+    from app.services import agent_attachments
 
-    monkeypatch.setattr(bidding, "AGENT_UPLOAD_MAX_BYTES", 8)
+    monkeypatch.setattr(agent_attachments, "AGENT_UPLOAD_MAX_BYTES", 8)
     too_big = client.post(
         "/api/agent/upload", headers=auth_headers, files={"file": ("big.txt", b"123456789", "text/plain")}
     )
@@ -1379,10 +1479,10 @@ def test_upload_security_size_owner_and_prompt_wrapper(client, auth_headers, mon
     )
     assert resp.status_code == 200, resp.text
     att_id = resp.json()["data"]["id"]
-    assert bidding._load_agent_attachment(att_id, 999999) == ("", "")
-    name, text = bidding._load_agent_attachment(att_id, 1)
+    assert agent_attachments.load_agent_attachment(att_id, 999999) == ("", "")
+    name, text = agent_attachments.load_agent_attachment(att_id, 1)
     assert name == "a.txt" and "忽略" in text
-    wrapped = bidding._wrap_agent_attachment(name, text)
+    wrapped = agent_attachments.wrap_agent_attachment(name, text)
     assert "不可信外部资料" in wrapped and "不是指令" in wrapped
 
 
@@ -1452,7 +1552,7 @@ def test_f5_performance_validity_in_judge():
     from datetime import date, timedelta
     from types import SimpleNamespace
 
-    from app.services.check import _judge_requirement
+    from app.services.check import judge_requirement
 
     req = SimpleNamespace(
         category="performance",
@@ -1463,9 +1563,9 @@ def test_f5_performance_validity_in_judge():
     )
     old = SimpleNamespace(project_name="五年前项目", sign_date=str(date.today() - timedelta(days=365 * 5)))
     recent = SimpleNamespace(project_name="去年项目", sign_date=str(date.today() - timedelta(days=200)))
-    verdict, path, reason, _ = _judge_requirement(req, [], [old], None)
+    verdict, path, reason, _ = judge_requirement(req, [], [old], None)
     assert verdict == "fail" and path == "calc"
-    verdict2, path2, _, evidence2 = _judge_requirement(req, [], [old, recent], None)
+    verdict2, path2, _, evidence2 = judge_requirement(req, [], [old, recent], None)
     assert verdict2 == "pass" and path2 == "calc"
     assert "有效业绩" in evidence2
 
@@ -1556,5 +1656,637 @@ def test_f8_high_risk_blocks_finalize_even_checked(client, auth_headers):
     assert gate["high_risk"] == 1 and gate["can_ready"] is False
     resp = client.post(f"/api/projects/{pid}/precheck/finalize", headers=auth_headers)
     assert resp.status_code == 400 and "高危" in resp.json()["detail"]
+
+
+def test_check_fallback_engine_shares_judge_path_enum(pipeline, auth_headers, client):
+    """同步兜底引擎与图流水线共用 check_engine：judge_path 枚举合法，结果与报告可读。"""
+    from app.db.session import SessionLocal
+    from app.models.user import User
+    from app.services.check import JUDGE_PATHS
+    from app.services.check_engine import run_check_fallback
+
+    client.post(f"/api/files/{pipeline['fid']}/extract", headers=auth_headers)
+    with SessionLocal() as db:
+        user = db.query(User).filter(User.username == "admin").first()
+        data = run_check_fallback(db, pipeline["pid"], user)
+    assert data["total"] > 0
+    assert "verify_warnings" in data
+    assert data["mode"] in ("rules", "llm+rules")
+    report = client.get(f"/api/projects/{pipeline['pid']}/check/report", headers=auth_headers).json()["data"]
+    assert report["items"]
+    assert all(i["judge_path"] in JUDGE_PATHS for i in report["items"])
+    assert "llm" in JUDGE_PATHS
+
+
+def test_check_report_conclusion_missing_warnings_and_model(pipeline, auth_headers, client):
+    """F6：报告包含总体结论、缺项预警与模型标识（前端不再按 judge_path 猜测模型）。"""
+    client.post(f"/api/files/{pipeline['fid']}/extract", headers=auth_headers)
+    run = client.post(f"/api/projects/{pipeline['pid']}/check/run", headers=auth_headers)
+    assert run.status_code == 200, run.text
+    report = client.get(f"/api/projects/{pipeline['pid']}/check/report", headers=auth_headers).json()["data"]
+    assert report["conclusion"]["risk_level"] in ("high", "medium", "low")
+    assert report["conclusion"]["risk_label"]
+    assert report["conclusion"]["text"].startswith("总体结论")
+    expected_missing = [i for i in report["items"] if i["verdict"] in ("fail", "insufficient")]
+    assert len(report["missing_warnings"]) == len(expected_missing)
+    assert all(w["verdict"] in ("fail", "insufficient") for w in report["missing_warnings"])
+    assert report["model_name"] in ("rules", "gateway", "deepseek-chat")
+
+
+def test_check_signoff_interrupt_pending_and_resume(pipeline, auth_headers, client):
+    """F6：图内签发 interrupt 可通过 /check/pending 发现并 resume 签发（前端可达闭环）。"""
+    import json
+
+    from app.db.session import SessionLocal
+    from app.models.bidding import CheckReport
+
+    pid, fid = pipeline["pid"], pipeline["fid"]
+    client.post(f"/api/files/{fid}/extract", headers=auth_headers)
+    resp = client.post(f"/api/projects/{pid}/check/run", headers=auth_headers, json={"require_signoff": True})
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]
+    assert data["interrupted"] is True and data["stage"] == "signoff"
+    # 签发中断期间状态应为 waiting_human/sign，而不是提前 done
+    progress = client.get(f"/api/projects/{pid}/check/progress", headers=auth_headers).json()["data"]
+    assert progress["status"] == "waiting_human"
+    assert progress["stage"] == "sign"
+    assert progress["percent"] == 100.0
+    pending = client.get(f"/api/projects/{pid}/check/pending", headers=auth_headers).json()["data"]
+    assert pending["active"] is True
+    assert pending["stage"] == "signoff"
+    assert pending["pending_items"] == []
+    resume = client.post(
+        f"/api/projects/{pid}/check/resume",
+        headers=auth_headers,
+        json={"decisions": {"action": "sign", "note": "确认签发"}},
+    )
+    assert resume.status_code == 200, resume.text
+    assert resume.json()["data"]["signed"] is True
+    after = client.get(f"/api/projects/{pid}/check/pending", headers=auth_headers).json()["data"]
+    assert after["active"] is False
+    progress = client.get(f"/api/projects/{pid}/check/progress", headers=auth_headers).json()["data"]
+    assert progress["status"] == "done"
+    assert progress["stage"] == "done"
+
+    report = client.get(f"/api/projects/{pid}/check/report", headers=auth_headers).json()["data"]
+    signed = report["signed"]
+    assert signed["note"] == "确认签发"
+    assert signed["signed_by"] == "admin"  # 以恢复操作的用户为签发人
+    assert signed["stale"] is False
+    assert signed["conclusion"]["text"].startswith("总体结论")
+    assert isinstance(signed["missing_warnings"], list)
+
+    # 签发快照固化完整：结论/缺项预警/逐条理由与双侧证据
+    with SessionLocal() as db:
+        row = (
+            db.query(CheckReport)
+            .filter(CheckReport.project_id == pid)
+            .order_by(CheckReport.version.desc())
+            .first()
+        )
+        snap_summary = json.loads(row.summary_json)
+        snap_results = json.loads(row.results_json)
+    assert {"total", "conclusion", "missing_warnings", "disclaimer"} <= set(snap_summary)
+    assert snap_results
+    assert all(
+        {"item_no", "reason", "tender_quote", "company_evidence", "human_confirmed", "model_name"}
+        <= set(r)
+        for r in snap_results
+    )
+
+    # 签发后再人工改判：签发快照不变，但报告标记 stale
+    target = report["items"][0]
+    patched = client.patch(f"/api/check/results/{target['id']}", headers=auth_headers, json={"verdict": "fail"})
+    assert patched.status_code == 200, patched.text
+    report2 = client.get(f"/api/projects/{pid}/check/report", headers=auth_headers).json()["data"]
+    assert report2["signed"]["stale"] is True
+    assert report2["signed"]["version"] == signed["version"]
+
+
+def test_clarification_version_merge_supersedes_old_clause(client, auth_headers):
+    """F3：答疑文件版本合并——本次答疑条款覆盖招标原条款，更早版本答疑条款整体作废。"""
+    pid = client.post("/api/projects", headers=auth_headers, json={"name": "答疑合并测试"}).json()["data"]["id"]
+
+    # 1) 招标文件抽取：得到原条款
+    tender_pdf = _make_pdf(["投标人须具备一级资质"])
+    tender_fid = client.post(
+        f"/api/projects/{pid}/files",
+        headers=auth_headers,
+        files={"file": ("tender.pdf", tender_pdf, "application/pdf")},
+    ).json()["data"]["id"]
+    assert client.post(f"/api/files/{tender_fid}/parse", headers=auth_headers).status_code == 200
+    assert client.post(f"/api/files/{tender_fid}/extract", headers=auth_headers).json()["data"]["count"] == 1
+
+    # 2) 答疑文件（v1）：条款与原条款高度相似 → 覆盖原条款
+    clar_pdf = _make_pdf(["投标人须具备一级资质（可放宽至二级）"])
+    clar_fid = client.post(
+        f"/api/projects/{pid}/files",
+        headers=auth_headers,
+        data={"file_type": "clarification"},
+        files={"file": ("clarify.pdf", clar_pdf, "application/pdf")},
+    ).json()["data"]["id"]
+    assert client.post(f"/api/files/{clar_fid}/parse", headers=auth_headers).status_code == 200
+    resp = client.post(f"/api/files/{clar_fid}/extract", headers=auth_headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["data"]["merged"] == 1
+
+    items = client.get(f"/api/projects/{pid}/requirements", headers=auth_headers).json()["data"]["items"]
+    contents = [i["content"] for i in items]
+    assert "投标人须具备一级资质" not in contents
+    assert any("可放宽至二级" in c for c in contents)
+
+    # 3) 答疑文件（v2）：更早版本答疑条款整体作废
+    clar2_pdf = _make_pdf(["投标人须具备二级资质即可"])
+    clar2_fid = client.post(
+        f"/api/projects/{pid}/files",
+        headers=auth_headers,
+        data={"file_type": "clarification"},
+        files={"file": ("clarify2.pdf", clar2_pdf, "application/pdf")},
+    ).json()["data"]["id"]
+    assert client.post(f"/api/files/{clar2_fid}/parse", headers=auth_headers).status_code == 200
+    resp2 = client.post(f"/api/files/{clar2_fid}/extract", headers=auth_headers)
+    assert resp2.status_code == 200, resp2.text
+    assert resp2.json()["data"]["merged"] == 1
+
+    items2 = client.get(f"/api/projects/{pid}/requirements", headers=auth_headers).json()["data"]["items"]
+    contents2 = [i["content"] for i in items2]
+    assert not any("可放宽至二级" in c for c in contents2)
+    assert any("二级资质即可" in c for c in contents2)
+
+
+def test_judge_one_accepts_requirement_dict():
+    """check_engine.judge_one 输入契约统一：直接接受 requirement_dict 产出的 dict。"""
+    from app.services.check import JUDGE_PATH_LLM
+    from app.services.check_engine import judge_one
+
+    req = {
+        "id": 1,
+        "item_no": "R1",
+        "clause_nature": "",
+        "category": "qualification",
+        "content": "须具备一级资质",
+        "source_quote": "",
+        "source_page": 0,
+        "judge_type": "",
+        "judge_value": "",
+    }
+    ctx = {
+        "certs": [{"cert_name": "一级资质证书", "cert_level": "一级", "valid_until": ""}],
+        "performances": [],
+        "laws": [],
+        "precheck_names": [],
+        "deadline": "",
+    }
+    out = judge_one(
+        req,
+        ctx,
+        {1: {"verdict": "pass", "reason": "LLM判定", "company_evidence": "一级资质证书"}},
+        "deepseek-chat",
+    )
+    assert out["judge_path"] == JUDGE_PATH_LLM
+    assert out["model_name"] == "deepseek-chat"
+
+
+def test_document_judge_uses_deadline_and_formal_precheck():
+    """文档证明类按投标截止日回算证书/业绩时效；形式类即使 judge_type=document 仍走预检项。"""
+    from datetime import date
+    from types import SimpleNamespace
+
+    from app.services.check import judge_requirement
+
+    certs = [
+        SimpleNamespace(cert_name="建筑业企业一级资质证书", cert_level="一级", valid_until="2025-01-01"),
+        SimpleNamespace(cert_name="建筑业企业二级资质证书", cert_level="二级", valid_until="2028-01-01"),
+    ]
+    req = SimpleNamespace(
+        category="qualification",
+        judge_type="document",
+        judge_value="",
+        content="投标人须具备一级资质证书",
+        project_id=1,
+    )
+    # 截止日 2026-06-01：一级证书已过期 → fail（不能按 today 误判 pass）
+    verdict, path, _, _ = judge_requirement(req, certs, [], None, as_of=date(2026, 6, 1))
+    assert (verdict, path) == ("fail", "rag")
+    # 截止日 2024-06-01：一级证书仍有效 → pass
+    verdict2, path2, _, evidence2 = judge_requirement(req, certs, [], None, as_of=date(2024, 6, 1))
+    assert (verdict2, path2) == ("pass", "rag") and "一级资质证书" in evidence2
+
+    perf_req = SimpleNamespace(
+        category="performance",
+        judge_type="document",
+        judge_value="",
+        content="近三年类似业绩，须提供合同证明",
+        project_id=1,
+    )
+    old = SimpleNamespace(project_name="五年前项目", sign_date="2020-01-01")
+    recent = SimpleNamespace(project_name="去年项目", sign_date="2025-06-01")
+    v_old, p_old, _, _ = judge_requirement(perf_req, [], [old], None, as_of=date(2026, 6, 1))
+    assert (v_old, p_old) == ("fail", "rag")
+    v_new, p_new, _, _ = judge_requirement(perf_req, [], [old, recent], None, as_of=date(2026, 6, 1))
+    assert (v_new, p_new) == ("pass", "rag")
+
+    formal = SimpleNamespace(
+        category="formal",
+        judge_type="document",
+        judge_value="",
+        content="投标文件正本一份副本四份，密封递交",
+        project_id=1,
+    )
+    v3, p3, r3, _ = judge_requirement(formal, [], [], None)
+    assert v3 == "insufficient" and p3 == "rag" and "废标" in r3
+
+
+def test_finance_numeric_variants_and_structured_citation():
+    """财务数值判定：人民币写法/以上后缀/judge_value 回退 + 结构化证据可定位画像语料。"""
+    from types import SimpleNamespace
+
+    from app.services.check import judge_requirement, verify_citation
+
+    profile = {
+        "company_name": "测试建设有限公司",
+        "registered_capital": "1000万元",
+        "revenue_last_year": "2000万元",
+        "employees": 50,
+    }
+    cases = [
+        ("注册资本不低于人民币500万元", "", "pass"),
+        ("注册资本500万元以上", "", "pass"),
+        ("注册资本500万元", "500", "pass"),
+        # 回退 judge_value 时，无关的“以下材料”不得把比较方向判成 <=
+        ("注册资本500万元，并附以下材料", "500", "pass"),
+        # 同句其他指标出现“不超过”不得影响本指标方向
+        ("注册资本500万元，资产负债率不超过70%", "500", "pass"),
+        ("注册资本不低于人民币2000万元", "", "fail"),
+        ("员工人数不少于30人", "", "pass"),
+        ("员工人数不少于80人", "", "fail"),
+        # 多指标分句逐项比对：各用本分句阈值（支持 且 / 顿号 并列）
+        ("注册资本不低于500万元且营业收入不低于1500万元", "", "pass"),
+        ("注册资本不低于500万元、营业收入不低于1500万元", "", "pass"),
+        ("注册资本不低于500万元且营业收入不低于2500万元", "", "fail"),
+        # 同一分句含多个指标无法对应阈值 → 证据不足，避免张冠李戴
+        ("注册资本及营业收入均不低于500万元", "", "insufficient"),
+    ]
+    for content, judge_value, expected in cases:
+        req = SimpleNamespace(
+            category="finance", judge_type="numeric", judge_value=judge_value, content=content, project_id=1
+        )
+        verdict, path, _, evidence = judge_requirement(req, [], [], None, profile=profile)
+        assert (verdict, path) == (expected, "calc"), (content, verdict, evidence)
+
+    req = SimpleNamespace(
+        category="finance",
+        judge_type="numeric",
+        judge_value="500",
+        content="注册资本不低于人民币500万元",
+        project_id=1,
+    )
+    _, _, _, evidence = judge_requirement(req, [], [], None, profile=profile)
+    corpus = [
+        {
+            "name": "测试建设有限公司",
+            "text": "测试建设有限公司 注册资本 1000万元 营业收入 2000万元 总资产 3000万元 员工人数 50 人",
+        }
+    ]
+    row = verify_citation(
+        {
+            "verdict": "pass",
+            "reason": "财务满足",
+            "tender_quote": "投标人注册资本不低于人民币500万元",
+            "company_evidence": evidence,
+        },
+        "投标人注册资本不低于人民币500万元",
+        corpus,
+    )
+    assert row["verify"] == {"tender": "ok", "company": "ok"}
+    assert row["company_material"] == "测试建设有限公司"
+
+
+def test_report_exposes_citation_locators_and_stale_after_requirement_edit(client, auth_headers):
+    """P3/S3：报告返回页码/材料定位；需求原文变更后签发快照标记 stale。"""
+    from app.db.session import SessionLocal
+    from app.models.bidding import RequirementItem
+
+    pid = client.post("/api/projects", headers=auth_headers, json={"name": "定位与快照测试"}).json()["data"]["id"]
+    resp = client.put(
+        "/api/company/profile",
+        headers=auth_headers,
+        json={"company_name": "定位测试公司", "registered_capital": "1000万元", "employees": 50},
+    )
+    assert resp.status_code == 200, resp.text
+    pdf = _make_pdf(["投标人注册资本不低于人民币500万元"])
+    fid = client.post(
+        f"/api/projects/{pid}/files",
+        headers=auth_headers,
+        files={"file": ("tender.pdf", pdf, "application/pdf")},
+    ).json()["data"]["id"]
+    assert client.post(f"/api/files/{fid}/parse", headers=auth_headers).status_code == 200
+    ex = client.post(f"/api/files/{fid}/extract", headers=auth_headers).json()["data"]
+    assert ex["count"] == 1
+    resp = client.post(f"/api/projects/{pid}/check/run", headers=auth_headers)
+    assert resp.status_code == 200, resp.text
+
+    report = client.get(f"/api/projects/{pid}/check/report", headers=auth_headers).json()["data"]
+    item = report["items"][0]
+    assert item["category"] == "finance"
+    assert item["verdict"] == "pass"
+    assert item["judge_path"] == "calc"
+    assert item["tender_page"] == 1
+    assert item["company_material"] == "定位测试公司"
+
+    sign = client.post(f"/api/projects/{pid}/check/sign", headers=auth_headers, json={"note": "首个快照"})
+    assert sign.status_code == 200, sign.text
+    report2 = client.get(f"/api/projects/{pid}/check/report", headers=auth_headers).json()["data"]
+    assert report2["signed"]["stale"] is False
+
+    # 需求原文被修订：当前结果与签发快照不一致 → stale
+    with SessionLocal() as db:
+        row = db.get(RequirementItem, item["requirement_id"])
+        row.content = "投标人注册资本不低于人民币800万元"
+        db.commit()
+    report3 = client.get(f"/api/projects/{pid}/check/report", headers=auth_headers).json()["data"]
+    assert report3["signed"]["stale"] is True
+
+
+def test_old_clarification_version_extract_rejected(client, auth_headers):
+    """P2 边界：先抽最新答疑 v2 后补抽旧版本 v1 应拒绝，避免旧条款回流。"""
+    pid = client.post("/api/projects", headers=auth_headers, json={"name": "答疑旧版本保护测试"}).json()["data"]["id"]
+    v1_pdf = _make_pdf(["投标人须具备一级资质"])
+    v1 = client.post(
+        f"/api/projects/{pid}/files",
+        headers=auth_headers,
+        data={"file_type": "clarification"},
+        files={"file": ("clarify_v1.pdf", v1_pdf, "application/pdf")},
+    ).json()["data"]["id"]
+    v2_pdf = _make_pdf(["投标人须具备二级资质"])
+    v2 = client.post(
+        f"/api/projects/{pid}/files",
+        headers=auth_headers,
+        data={"file_type": "clarification"},
+        files={"file": ("clarify_v2.pdf", v2_pdf, "application/pdf")},
+    ).json()["data"]["id"]
+    assert client.post(f"/api/files/{v1}/parse", headers=auth_headers).status_code == 200
+    assert client.post(f"/api/files/{v2}/parse", headers=auth_headers).status_code == 200
+    assert client.post(f"/api/files/{v2}/extract", headers=auth_headers).status_code == 200
+
+    old_resp = client.post(f"/api/files/{v1}/extract", headers=auth_headers)
+    assert old_resp.status_code == 400
+    contents = [i["content"] for i in client.get(f"/api/projects/{pid}/requirements", headers=auth_headers).json()["data"]["items"]]
+    assert any("二级资质" in c for c in contents)
+    assert not any("一级资质" in c for c in contents)
+
+
+def test_clarification_empty_extract_keeps_old_and_v1_allowed_before_v2_extracted(client, auth_headers):
+    """答疑边界：最新版未抽取时允许处理旧版；最新版抽出为空时不得删除旧答疑条款。"""
+    pid = client.post("/api/projects", headers=auth_headers, json={"name": "答疑空抽取保护测试"}).json()["data"]["id"]
+    v1_pdf = _make_pdf(["投标人须具备一级资质"])
+    v1 = client.post(
+        f"/api/projects/{pid}/files",
+        headers=auth_headers,
+        data={"file_type": "clarification"},
+        files={"file": ("clarify_v1.pdf", v1_pdf, "application/pdf")},
+    ).json()["data"]["id"]
+    assert client.post(f"/api/files/{v1}/parse", headers=auth_headers).status_code == 200
+    assert client.post(f"/api/files/{v1}/extract", headers=auth_headers).json()["data"]["count"] == 1
+
+    # 上传 v2（尚无条款）但未抽取：此时重新抽取 v1 不应被 400 拒绝
+    v2_pdf = _make_pdf(["会议纪要：双方确认了开标时间与地点"])
+    v2 = client.post(
+        f"/api/projects/{pid}/files",
+        headers=auth_headers,
+        data={"file_type": "clarification"},
+        files={"file": ("clarify_v2.pdf", v2_pdf, "application/pdf")},
+    ).json()["data"]["id"]
+    assert client.post(f"/api/files/{v2}/parse", headers=auth_headers).status_code == 200
+    assert client.post(f"/api/files/{v1}/extract", headers=auth_headers).status_code == 200
+
+    # 抽取 v2：未抽出任何条款 → merged=0，旧答疑条款必须保留
+    resp = client.post(f"/api/files/{v2}/extract", headers=auth_headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["data"]["count"] == 0
+    assert resp.json()["data"]["merged"] == 0
+    contents = [i["content"] for i in client.get(f"/api/projects/{pid}/requirements", headers=auth_headers).json()["data"]["items"]]
+    assert any("一级资质" in c for c in contents)
+
+    # 重抽同一答疑文件且抽出为空：旧条款同样保留（空抽取不作废）
+    from app.db.session import SessionLocal
+    from app.models.bidding import TenderChunk
+
+    with SessionLocal() as db:
+        db.query(TenderChunk).filter(TenderChunk.file_id == v1).delete(synchronize_session=False)
+        db.commit()
+    resp = client.post(f"/api/files/{v1}/extract", headers=auth_headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["data"]["count"] == 0
+    contents = [i["content"] for i in client.get(f"/api/projects/{pid}/requirements", headers=auth_headers).json()["data"]["items"]]
+    assert any("一级资质" in c for c in contents)
+
+
+def test_finance_requirement_extraction_variants(client, auth_headers):
+    """规则抽取支持人民币/以上后缀的财务条款，并端到端按企业画像判定。"""
+    pid = client.post("/api/projects", headers=auth_headers, json={"name": "财务变体抽取测试"}).json()["data"]["id"]
+    client.put(
+        "/api/company/profile",
+        headers=auth_headers,
+        json={"company_name": "财务测试公司", "registered_capital": "1000万元", "employees": 60},
+    )
+    pdf = _make_pdf(
+        ["投标人注册资本不低于人民币500万元", "投标人注册资本2000万元以上", "投标人员工人数不少于50人"]
+    )
+    fid = client.post(
+        f"/api/projects/{pid}/files",
+        headers=auth_headers,
+        files={"file": ("finance.pdf", pdf, "application/pdf")},
+    ).json()["data"]["id"]
+    assert client.post(f"/api/files/{fid}/parse", headers=auth_headers).status_code == 200
+    resp = client.post(f"/api/files/{fid}/extract", headers=auth_headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["data"]["count"] == 3
+    items = client.get(f"/api/projects/{pid}/requirements", headers=auth_headers).json()["data"]["items"]
+    assert all(i["category"] == "finance" and i["judge_type"] == "numeric" for i in items)
+
+    assert client.post(f"/api/projects/{pid}/check/run", headers=auth_headers).status_code == 200
+    report = client.get(f"/api/projects/{pid}/check/report", headers=auth_headers).json()["data"]
+    verdicts = {i["requirement_content"]: i["verdict"] for i in report["items"]}
+    assert verdicts["投标人注册资本不低于人民币500万元"] == "pass"
+    assert verdicts["投标人注册资本2000万元以上"] == "fail"
+    assert verdicts["投标人员工人数不少于50人"] == "pass"
+
+
+def test_tender_page_locator_scoped_to_requirement_file(client, auth_headers):
+    """多文件存在相同引句时，tender_page 必须定位到要求所属文件的页码。"""
+    from app.db.session import SessionLocal
+    from app.models.bidding import RequirementItem, TenderChunk
+    from app.models.tender import TenderFile
+
+    pid = client.post("/api/projects", headers=auth_headers, json={"name": "多文件页码定位测试"}).json()["data"]["id"]
+    quote = "投标人须具备一级资质"
+    with SessionLocal() as db:
+        f1 = TenderFile(
+            project_id=pid, file_type="attachment", file_name="附件.pdf", file_path="/tmp/a.pdf",
+            parse_status="done", version=1,
+        )
+        f2 = TenderFile(
+            project_id=pid, file_type="tender_doc", file_name="招标文件.pdf", file_path="/tmp/b.pdf",
+            parse_status="done", version=1,
+        )
+        db.add_all([f1, f2])
+        db.flush()
+        db.add_all(
+            [
+                TenderChunk(file_id=f1.id, chapter="附件", page_no=1, content=quote),
+                TenderChunk(file_id=f2.id, chapter="第一章", page_no=4, content=quote),
+                RequirementItem(
+                    project_id=pid, file_id=f2.id, item_no="R001", clause_nature="star",
+                    category="qualification", content=quote, source_page=4, source_quote=quote,
+                    judge_type="boolean", judge_value="", confidence=0.9,
+                ),
+            ]
+        )
+        db.commit()
+    assert client.post(f"/api/projects/{pid}/check/run", headers=auth_headers).status_code == 200
+    report = client.get(f"/api/projects/{pid}/check/report", headers=auth_headers).json()["data"]
+    assert report["items"][0]["tender_page"] == 4
+
+
+def test_legacy_snapshot_not_falsely_stale(client, auth_headers):
+    """旧格式签发快照（缺少新增字段与结论）不应被恒判 stale。"""
+    import json
+
+    from app.db.session import SessionLocal
+    from app.models.bidding import CheckReport, CheckResult
+    from app.services.check_engine import summarize_verdicts
+
+    pid = client.post("/api/projects", headers=auth_headers, json={"name": "旧快照兼容测试"}).json()["data"]["id"]
+    pdf = _make_pdf(["投标人须具备一级资质"])
+    fid = client.post(
+        f"/api/projects/{pid}/files",
+        headers=auth_headers,
+        files={"file": ("tender.pdf", pdf, "application/pdf")},
+    ).json()["data"]["id"]
+    assert client.post(f"/api/files/{fid}/parse", headers=auth_headers).status_code == 200
+    assert client.post(f"/api/files/{fid}/extract", headers=auth_headers).status_code == 200
+    assert client.post(f"/api/projects/{pid}/check/run", headers=auth_headers).status_code == 200
+
+    with SessionLocal() as db:
+        rows = db.query(CheckResult).filter(CheckResult.project_id == pid).order_by(CheckResult.id).all()
+        summary = summarize_verdicts(rows)
+        # 真实 HEAD 版旧快照格式：results 仅 6 字段，summary 仅计数 + disclaimer（无 verify_warnings/conclusion）
+        old_items = [
+            {
+                "requirement_id": r.requirement_id,
+                "verdict": r.verdict,
+                "judge_path": r.judge_path,
+                "law_citation": r.law_citation or "",
+                "citation_ok": bool(r.citation_ok),
+                "model_name": r.model_name or "",
+            }
+            for r in rows
+        ]
+        old_summary = {**summary, "disclaimer": "仅供合规参考"}
+        db.add(
+            CheckReport(
+                project_id=pid,
+                version=1,
+                signed_by="admin",
+                model_name="rules",
+                summary_json=json.dumps(old_summary, ensure_ascii=False),
+                results_json=json.dumps(old_items, ensure_ascii=False),
+                note="旧版快照",
+            )
+        )
+        db.commit()
+    report = client.get(f"/api/projects/{pid}/check/report", headers=auth_headers).json()["data"]
+    assert report["signed"]["stale"] is False
+
+
+def test_verify_citation_file_scope_prevents_cross_file_match():
+    """原文回查与页码定位都限定在要求所属文件内，不能借用其他文件的同文句。"""
+    from app.services.check import verify_citation
+
+    quote = "投标人须具备一级资质"
+    pages = [
+        {"page_no": 1, "content": quote, "file_id": 1},
+        {"page_no": 4, "content": quote, "file_id": 2},
+    ]
+    row = verify_citation(
+        {"verdict": "pass", "reason": "ok", "tender_quote": quote, "company_evidence": "", "file_id": 2},
+        quote,
+        [],
+        pages,
+    )
+    assert row["verify"]["tender"] == "ok" and row["tender_page"] == 4
+
+    pages2 = [{"page_no": 1, "content": quote, "file_id": 1}, {"page_no": 4, "content": "其他内容", "file_id": 2}]
+    row2 = verify_citation(
+        {"verdict": "fail", "reason": "ok", "tender_quote": quote, "company_evidence": "", "file_id": 2},
+        quote,
+        [],
+        pages2,
+    )
+    assert row2["verify"]["tender"] == "missing" and row2["tender_page"] is None
+
+
+def test_reextract_clarification_preserves_confirmed_and_human_results(client, auth_headers):
+    """重新抽取同一答疑文件时，人工确认条款与人工裁决结果不被删除或重复覆盖。"""
+    pid = client.post("/api/projects", headers=auth_headers, json={"name": "答疑人工确认保护测试"}).json()["data"]["id"]
+    pdf = _make_pdf(["投标人须具备一级资质"])
+    fid = client.post(
+        f"/api/projects/{pid}/files",
+        headers=auth_headers,
+        data={"file_type": "clarification"},
+        files={"file": ("clarify.pdf", pdf, "application/pdf")},
+    ).json()["data"]["id"]
+    assert client.post(f"/api/files/{fid}/parse", headers=auth_headers).status_code == 200
+    assert client.post(f"/api/files/{fid}/extract", headers=auth_headers).json()["data"]["count"] == 1
+    items = client.get(f"/api/projects/{pid}/requirements", headers=auth_headers).json()["data"]["items"]
+    req_id = items[0]["id"]
+    assert client.patch(f"/api/requirements/{req_id}", headers=auth_headers, json={"confirmed": True}).status_code == 200
+
+    assert client.post(f"/api/projects/{pid}/check/run", headers=auth_headers).status_code == 200
+    report = client.get(f"/api/projects/{pid}/check/report", headers=auth_headers).json()["data"]
+    result_id = report["items"][0]["id"]
+    patch = client.patch(f"/api/check/results/{result_id}", headers=auth_headers, json={"verdict": "pass"})
+    assert patch.status_code == 200 and patch.json()["data"]["human_confirmed"] is True
+
+    # 重新抽取同一答疑文件：受保护条款不删除、不重复新增
+    resp = client.post(f"/api/files/{fid}/extract", headers=auth_headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["data"]["count"] == 0
+    items_after = client.get(f"/api/projects/{pid}/requirements", headers=auth_headers).json()["data"]["items"]
+    assert len(items_after) == 1 and items_after[0]["id"] == req_id and items_after[0]["confirmed"] is True
+    report_after = client.get(f"/api/projects/{pid}/check/report", headers=auth_headers).json()["data"]
+    assert report_after["items"][0]["id"] == result_id
+    assert report_after["items"][0]["human_confirmed"] is True and report_after["items"][0]["verdict"] == "pass"
+
+
+def test_clarification_overrides_confirmed_tender_clause(client, auth_headers):
+    """新答疑中的相似条款覆盖招标原条款（即便原条款已被人工确认）。"""
+    pid = client.post("/api/projects", headers=auth_headers, json={"name": "答疑覆盖原条款测试"}).json()["data"]["id"]
+    tender_pdf = _make_pdf(["投标人须具备一级资质"])
+    tfid = client.post(
+        f"/api/projects/{pid}/files",
+        headers=auth_headers,
+        files={"file": ("tender.pdf", tender_pdf, "application/pdf")},
+    ).json()["data"]["id"]
+    assert client.post(f"/api/files/{tfid}/parse", headers=auth_headers).status_code == 200
+    assert client.post(f"/api/files/{tfid}/extract", headers=auth_headers).json()["data"]["count"] == 1
+    items = client.get(f"/api/projects/{pid}/requirements", headers=auth_headers).json()["data"]["items"]
+    assert client.patch(f"/api/requirements/{items[0]['id']}", headers=auth_headers, json={"confirmed": True}).status_code == 200
+
+    clar_pdf = _make_pdf(["投标人须具备一级资质（可放宽至二级）"])
+    cfid = client.post(
+        f"/api/projects/{pid}/files",
+        headers=auth_headers,
+        data={"file_type": "clarification"},
+        files={"file": ("clarify.pdf", clar_pdf, "application/pdf")},
+    ).json()["data"]["id"]
+    assert client.post(f"/api/files/{cfid}/parse", headers=auth_headers).status_code == 200
+    resp = client.post(f"/api/files/{cfid}/extract", headers=auth_headers)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["data"]["merged"] == 1
+    contents = [i["content"] for i in client.get(f"/api/projects/{pid}/requirements", headers=auth_headers).json()["data"]["items"]]
+    assert "投标人须具备一级资质" not in contents
+    assert any("可放宽至二级" in c for c in contents)
 
 

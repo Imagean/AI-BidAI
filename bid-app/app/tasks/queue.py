@@ -23,6 +23,7 @@ def _serialize(job: TaskJob, include_payload: bool = False) -> dict:
     data = {
         "id": job.id,
         "task_type": job.task_type,
+        "owner_user_id": job.owner_user_id,
         "status": job.status,
         "attempts": job.attempts,
         "max_attempts": job.max_attempts,
@@ -38,10 +39,12 @@ def _serialize(job: TaskJob, include_payload: bool = False) -> dict:
     return data
 
 
-def enqueue(task_type: str, payload: dict, max_attempts: int = 3) -> dict:
+def enqueue(task_type: str, payload: dict, max_attempts: int = 3, owner_user_id: int | None = None) -> dict:
+    """入队。owner_user_id 由服务端调用方显式传入并固化，作为后续授权的可信归属。"""
     with SessionLocal() as db:
         job = TaskJob(
             task_type=task_type,
+            owner_user_id=owner_user_id,
             payload_json=json.dumps(payload, ensure_ascii=False),
             status="pending",
             attempts=0,
@@ -166,6 +169,17 @@ def complete(job_id: int, result: dict) -> None:
                 finished_at=_now(),
                 error="",
             )
+        )
+        db.commit()
+
+
+def fail(job_id: int, error: str) -> None:
+    """直接把任务置为 failed（不再重试），用于无归属等不可恢复场景。"""
+    with SessionLocal() as db:
+        db.execute(
+            update(TaskJob)
+            .where(TaskJob.id == job_id)
+            .values(status="failed", error=error[:500], finished_at=_now())
         )
         db.commit()
 

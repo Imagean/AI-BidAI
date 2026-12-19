@@ -1,6 +1,6 @@
 """异步任务处理器注册表。新增任务类型时在此注册函数即可。"""
 from app.db.session import SessionLocal
-from app.graph import progress
+from app.services import check_progress as progress
 
 
 def _load_user(db, user_id: int):
@@ -13,7 +13,7 @@ def _load_user(db, user_id: int):
 
 
 def run_check_task(payload: dict) -> dict:
-    """后台执行符合性自查（不启用人工裁决中断）。"""
+    """后台执行符合性自查（不启用人工裁决中断，存在证据不足项时置为 waiting_human）。"""
     from app.graph.check_pipeline import build_check_graph, create_check_thread
 
     project_id = int(payload["project_id"])
@@ -21,14 +21,17 @@ def run_check_task(payload: dict) -> dict:
     with SessionLocal() as db:
         graph = build_check_graph(db, user_id)
         result = graph.invoke(
-            {"project_id": project_id, "user_id": user_id, "require_confirmation": False},
-            config={"configurable": {"thread_id": create_check_thread(project_id)}},
+            {"project_id": project_id, "user_id": user_id, "require_confirmation": False, "defer_finish": True},
+            # 后台任务是独立新一轮（不启用人工裁决中断），强制新线程，避免复用前台未恢复的中断线程。
+            config={"configurable": {"thread_id": create_check_thread(project_id, user_id, force_new=True)}},
         )
-    if result.get("__interrupt__"):
-        pending = result["__interrupt__"][0].value.get("pending_items", [])
+    summary = result.get("summary", {})
+    # 后台任务不启用中断：存在证据不足项时标记 waiting_human，由人工在明细表裁决
+    if summary.get("insufficient"):
         progress.set_stage(project_id, "confirm", "waiting_human")
-        return {"interrupted": True, "pending_items": pending}
-    return result.get("summary", {})
+        return {**summary, "waiting_human": True}
+    progress.finish(project_id, summary)
+    return summary
 
 
 def run_file_parse(payload: dict) -> dict:

@@ -10,8 +10,9 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
-from app.api.auth import write_audit
+from app.core.audit import write_audit
 from app.core.deps import get_current_user
+from app.core.text import escape_like
 from app.db.session import get_db
 from app.models.bidding import RealEvalItem
 from app.models.user import User
@@ -116,8 +117,13 @@ def list_items(
     elif status in ("ai_draft", "human"):
         q = q.filter(RealEvalItem.label_status == status)
     if keyword:
-        like = f"%{keyword.strip()}%"
-        q = q.filter(or_(RealEvalItem.content.like(like), RealEvalItem.source_title.like(like)))
+        like = f"%{escape_like(keyword.strip())}%"
+        q = q.filter(
+            or_(
+                RealEvalItem.content.like(like, escape="\\"),
+                RealEvalItem.source_title.like(like, escape="\\"),
+            )
+        )
     total = q.count()
     rows = q.order_by(RealEvalItem.item_id).offset((page - 1) * page_size).limit(page_size).all()
     return ApiResponse(

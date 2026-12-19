@@ -7,10 +7,14 @@ import hashlib
 
 from mcp.server.mcpserver import MCPServer
 
+from app.mcp.common import audited_call
+
 mcp = MCPServer("mock-credit-api", instructions="模拟企业信用核验 API：输入企业名返回信用分/等级/风险项。")
 
 
-def query_company_credit(db=None, company_name: str = "") -> dict:
+def query_company_credit(db=None, company_name: str = "", owner_id: int | None = None) -> dict:
+    # owner_id 仅为满足 registry.call_tool 的归属形参契约：征信是公开 mock 数据，不按租户隔离。
+    # 声明该形参后，registry 的 fail-closed 检查可正常注入调用者身份并放行普通用户。
     name = company_name.strip()
     if not name:
         raise ValueError("company_name 不能为空")
@@ -32,9 +36,15 @@ def query_company_credit(db=None, company_name: str = "") -> dict:
 
 
 @mcp.tool()
-def tool_query_company_credit(company_name: str) -> dict:
-    """核验企业信用：返回信用分/等级/经营异常/涉诉/投标限制。"""
-    return query_company_credit(company_name=company_name)
+def tool_query_company_credit(company_name: str, owner_id: int | None = None) -> dict:
+    """核验企业信用：返回信用分/等级/经营异常/涉诉/投标限制（强制调用者归属）。"""
+    return audited_call(
+        owner_id,
+        "mock-credit-api",
+        "mock-credit-api.query_company_credit",
+        {"company_name": company_name},
+        lambda _owner: query_company_credit(company_name=company_name),
+    )
 
 
 if __name__ == "__main__":

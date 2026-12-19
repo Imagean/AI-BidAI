@@ -5,12 +5,14 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from app.api.auth import write_audit
+from app.core.audit import write_audit
 from app.core.deps import get_current_user
+from app.core.ownership import ensure_resource_owner, filter_by_owner
 from app.db.session import get_db
 from app.models.bidding import CompanyCert, CompanyMaterialFile, CompanyPerformance, CompanyProfile, CompanyStaffCert
 from app.models.user import User
 from app.schemas.common import ApiResponse
+from app.services.check import period_cutoff
 
 router = APIRouter(prefix="/api/company", tags=["company"])
 
@@ -112,13 +114,17 @@ def _staff_dict(c: CompanyStaffCert) -> dict:
 
 @router.get("/staff-certs", response_model=ApiResponse)
 def list_staff_certs(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    rows = db.query(CompanyStaffCert).order_by(CompanyStaffCert.id.desc()).all()
+    rows = (
+        filter_by_owner(db.query(CompanyStaffCert), CompanyStaffCert.owner_id, user)
+        .order_by(CompanyStaffCert.id.desc())
+        .all()
+    )
     return ApiResponse(data=[_staff_dict(r) for r in rows])
 
 
 @router.post("/staff-certs", response_model=ApiResponse)
 def create_staff_cert(body: StaffCertIn, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    row = CompanyStaffCert(**body.model_dump())
+    row = CompanyStaffCert(**body.model_dump(), owner_id=user.id)
     db.add(row)
     db.commit()
     db.refresh(row)
@@ -137,6 +143,7 @@ def delete_staff_cert(cert_id: int, user: User = Depends(get_current_user), db: 
     row = db.get(CompanyStaffCert, cert_id)
     if row is None:
         raise HTTPException(status_code=404, detail="人员证书不存在")
+    ensure_resource_owner(row, user, detail="无权删除该人员证书")
     db.delete(row)
     db.commit()
     write_audit(db, user, "delete", "company_staff_cert", f"删除人员证书 {cert_id}")
@@ -205,7 +212,9 @@ def expiring(
     """证书/人员证书到期预警：已过期与 N 天内到期。"""
     today = date.today()
     rows = []
-    for c in db.query(CompanyCert).filter(CompanyCert.valid_until.isnot(None)).all():
+    for c in filter_by_owner(
+        db.query(CompanyCert).filter(CompanyCert.valid_until.isnot(None)), CompanyCert.owner_id, user
+    ).all():
         left = (c.valid_until - today).days
         if left <= days:
             rows.append(
@@ -217,7 +226,11 @@ def expiring(
                     "status": "expired" if left < 0 else "expiring",
                 }
             )
-    for c in db.query(CompanyStaffCert).filter(CompanyStaffCert.valid_until.isnot(None)).all():
+    for c in filter_by_owner(
+        db.query(CompanyStaffCert).filter(CompanyStaffCert.valid_until.isnot(None)),
+        CompanyStaffCert.owner_id,
+        user,
+    ).all():
         left = (c.valid_until - today).days
         if left <= days:
             rows.append(
@@ -243,12 +256,11 @@ def valid_performances(
 ):
     """按投标截止日回算 N 年内业绩（PRD F5 时效性校验）。"""
     end = deadline or date.today()
-    try:
-        cutoff = end.replace(year=end.year - years)
-    except ValueError:  # 2 月 29 日
-        cutoff = end.replace(year=end.year - years, day=28)
+    cutoff = period_cutoff(end, years)
     rows = []
-    for p in db.query(CompanyPerformance).order_by(CompanyPerformance.id.desc()).all():
+    for p in filter_by_owner(
+        db.query(CompanyPerformance), CompanyPerformance.owner_id, user
+    ).order_by(CompanyPerformance.id.desc()).all():
         in_range = bool(p.sign_date and cutoff <= p.sign_date <= end)
         rows.append(
             {

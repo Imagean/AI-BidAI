@@ -3,16 +3,20 @@ from datetime import date, datetime, time, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
-from app.api.auth import write_audit
+from app.core.audit import write_audit
 from app.core.deps import get_current_user
+from app.core.ownership import filter_by_owner
+from app.core.text import escape_like
 from app.core.timeutil import ensure_utc, iso_utc, local_to_utc, utc_now
 from app.db.session import get_db
+from app.models.bidding import RequirementItem
 from app.models.tender import Announcement, BidCalendar, Opportunity, TenderFile, TenderProject
 from app.models.user import User
 from app.schemas.common import ApiResponse
+from app.services.project_access import get_project, owned_project_ids
 
 router = APIRouter(prefix="/api", tags=["business"])
 
@@ -46,19 +50,58 @@ class ProjectUpdate(BaseModel):
 def list_projects(
     keyword: str = "",
     status: str = "",
+    has_tender_doc: bool = False,
+    has_requirements: bool = False,
     page: int = 1,
     page_size: int = 20,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    q = db.query(TenderProject)
+    # 归属隔离：普通用户仅可见本人项目（无主项目不展示，与 get_project 口径一致）
+    q = filter_by_owner(db.query(TenderProject), TenderProject.owner_id, user)
     if keyword:
-        like = f"%{keyword}%"
-        q = q.filter(or_(TenderProject.name.like(like), TenderProject.tender_no.like(like)))
+        like = f"%{escape_like(keyword)}%"
+        q = q.filter(or_(TenderProject.name.like(like, escape="\\"), TenderProject.tender_no.like(like, escape="\\")))
     if status:
         q = q.filter(TenderProject.status == status)
+    if has_tender_doc:
+        # 仅返回已上传招标文档（file_type=tender_doc）的项目，供自查等工作台选择器使用
+        q = q.filter(
+            TenderProject.id.in_(
+                db.query(TenderFile.project_id).filter(TenderFile.file_type == "tender_doc")
+            )
+        )
+    if has_requirements:
+        # 仅返回已抽取到要求条目的项目：自查的本质是对要求逐条核查，
+        # 有文档但零要求的项目选进去只会撞「尚无抽取的要求」，不应出现在自查选择器里。
+        q = q.filter(
+            TenderProject.id.in_(db.query(RequirementItem.project_id))
+        )
     total = q.count()
     items = q.order_by(TenderProject.id.desc()).offset((page - 1) * page_size).limit(page_size).all()
+    ids = [p.id for p in items]
+    file_counts: dict[int, int] = {}
+    doc_counts: dict[int, int] = {}
+    req_counts: dict[int, int] = {}
+    if ids:
+        file_counts = dict(
+            db.query(TenderFile.project_id, func.count(TenderFile.id))
+            .filter(TenderFile.project_id.in_(ids))
+            .group_by(TenderFile.project_id)
+            .all()
+        )
+        doc_counts = dict(
+            db.query(TenderFile.project_id, func.count(TenderFile.id))
+            .filter(TenderFile.project_id.in_(ids), TenderFile.file_type == "tender_doc")
+            .group_by(TenderFile.project_id)
+            .all()
+        )
+        req_counts = dict(
+            db.query(RequirementItem.project_id, func.count(RequirementItem.id))
+            .filter(RequirementItem.project_id.in_(ids))
+            .group_by(RequirementItem.project_id)
+            .all()
+        )
     return ApiResponse(
         data={
             "total": total,
@@ -75,6 +118,9 @@ def list_projects(
                     "stage": p.stage,
                     "submit_deadline": p.submit_deadline,
                     "remark": p.remark,
+                    "file_count": file_counts.get(p.id, 0),
+                    "tender_doc_count": doc_counts.get(p.id, 0),
+                    "requirement_count": req_counts.get(p.id, 0),
                 }
                 for p in items
             ],
@@ -106,10 +152,8 @@ def create_project(
 
 
 @router.get("/projects/{project_id}", response_model=ApiResponse)
-def get_project(project_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    p = db.query(TenderProject).filter(TenderProject.id == project_id).first()
-    if p is None:
-        raise HTTPException(status_code=404, detail="项目不存在")
+def read_project(project_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    p = get_project(db, project_id, user)
     files = db.query(TenderFile).filter(TenderFile.project_id == project_id).all()
     return ApiResponse(
         data={
@@ -146,9 +190,7 @@ def update_project(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    p = db.query(TenderProject).filter(TenderProject.id == project_id).first()
-    if p is None:
-        raise HTTPException(status_code=404, detail="项目不存在")
+    p = get_project(db, project_id, user)
     patch = body.model_dump(exclude_none=True)
     new_stage = patch.get("stage")
     if new_stage and new_stage != p.stage:
@@ -172,9 +214,7 @@ def delete_project(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    p = db.query(TenderProject).filter(TenderProject.id == project_id).first()
-    if p is None:
-        raise HTTPException(status_code=404, detail="项目不存在")
+    p = get_project(db, project_id, user)
     p.status = "abandoned"
     db.commit()
     write_audit(db, user, "delete", "tender_project", f"废弃项目 {p.id}")
@@ -193,7 +233,7 @@ def list_announcements(
 ):
     q = db.query(Announcement)
     if keyword:
-        q = q.filter(Announcement.title.like(f"%{keyword}%"))
+        q = q.filter(Announcement.title.like(f"%{escape_like(keyword)}%", escape="\\"))
     if match_status:
         q = q.filter(Announcement.match_status == match_status)
     total = q.count()
@@ -280,12 +320,13 @@ def list_calendar(
     db: Session = Depends(get_db),
 ):
     now = utc_now()
-    events = (
-        db.query(BidCalendar)
-        .filter(BidCalendar.event_time >= now, BidCalendar.event_time <= now + timedelta(days=upcoming_days))
-        .order_by(BidCalendar.event_time)
-        .all()
+    q = db.query(BidCalendar).filter(
+        BidCalendar.event_time >= now, BidCalendar.event_time <= now + timedelta(days=upcoming_days)
     )
+    owned_ids = owned_project_ids(db, user)
+    if owned_ids is not None:
+        q = q.filter(BidCalendar.project_id.in_(owned_ids))
+    events = q.order_by(BidCalendar.event_time).all()
     return ApiResponse(
         data=[
             {
@@ -313,9 +354,7 @@ def create_calendar_event(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    project = db.get(TenderProject, body.project_id)
-    if project is None:
-        raise HTTPException(status_code=404, detail="项目不存在")
+    get_project(db, body.project_id, user)
     event = BidCalendar(
         project_id=body.project_id,
         event_type=body.event_type,
@@ -334,6 +373,12 @@ def delete_calendar_event(event_id: int, user: User = Depends(get_current_user),
     event = db.get(BidCalendar, event_id)
     if event is None:
         raise HTTPException(status_code=404, detail="日历节点不存在")
+    if event.project_id is None:
+        # 历史无主节点（project_id 为空）仅管理员可删除
+        if not user.is_admin:
+            raise HTTPException(status_code=403, detail="无权访问该项目")
+    else:
+        get_project(db, event.project_id, user)
     db.delete(event)
     db.commit()
     write_audit(db, user, "delete", "bid_calendar", f"删除日历节点 {event_id}")

@@ -2,6 +2,11 @@
 import ast
 
 
+def escape_like(value: str) -> str:
+    """转义 SQL LIKE 通配符（%、_、\\），配合 `.like(pattern, escape="\\\\")` 使用。"""
+    return (value or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def unwrap_imported_text(raw: str) -> tuple[int, str]:
     """兼容历史导入脚本把 {'page': N, 'text': '...'} 字典写成段落的 DOCX。"""
     text = (raw or "").strip()

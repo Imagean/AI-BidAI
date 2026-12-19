@@ -152,7 +152,8 @@ async function saveScenario() {
 }
 
 async function loadProjects() {
-  const data = await request.get('/projects', { params: { page_size: 100 } })
+  // 评分基于已抽取的要求：仅显示有招标文档且已抽到要求的项目
+  const data = await request.get('/projects', { params: { page_size: 100, has_tender_doc: true, has_requirements: true } })
   projects.value = data.items
 }
 

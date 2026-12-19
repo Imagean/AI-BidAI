@@ -1,7 +1,13 @@
 """全局配置：从环境变量读取，本地开发默认 SQLite，容器内用 MySQL。"""
 from functools import lru_cache
+from pathlib import Path
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings
+
+# 存储目录基准固定为 bid-app 项目根（config.py 位于 app/core/ 下，向上三级），与进程 CWD 解耦：
+# API 进程与 MCP stdio 独立进程 CWD 可能不同，若配置相对路径会导致两边解析不一致。
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
 class Settings(BaseSettings):
@@ -41,6 +47,42 @@ class Settings(BaseSettings):
     TENDER_OCR_ENABLED: bool = True
     # n8n 自动化（PRD 集成层）：配置 webhook 后推送解析完成/自查完成/截止提醒/周报事件
     N8N_WEBHOOK_URL: str = ""
+    # MCP stdio 服务端归属：配置后优先于客户端 owner_id 参数；为空需客户端显式传 owner_id
+    MCP_OWNER_ID: str = ""
+
+    @field_validator("STORAGE_DIR", mode="after")
+    @classmethod
+    def _abs_storage_dir(cls, value: str) -> str:
+        """相对 STORAGE_DIR 解析为项目根下的绝对路径，消除跨进程 CWD 差异。"""
+        path = Path(value).expanduser()
+        if not path.is_absolute():
+            path = _PROJECT_ROOT / path
+        return str(path.resolve())
+
+    @field_validator("CHROMA_PATH", mode="after")
+    @classmethod
+    def _abs_chroma_path(cls, value: str) -> str:
+        """本地 Chroma 目录固定解析到项目根；`:ephemeral:` 内存模式保持不变。"""
+        raw = (value or "").strip()
+        if not raw or raw == ":ephemeral:":
+            return raw
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            path = _PROJECT_ROOT / path
+        return str(path.resolve())
+
+    @field_validator("DATABASE_URL", mode="after")
+    @classmethod
+    def _abs_sqlite_url(cls, value: str) -> str:
+        """相对 SQLite 文件路径固定到项目根（sqlite:// 内存库与绝对路径/JDBC 不变）。"""
+        prefix = "sqlite:///"
+        if not value.startswith(prefix):
+            return value
+        raw = value[len(prefix) :]
+        if not raw or raw == ":memory:" or Path(raw).is_absolute() or raw.startswith("C:") or raw.startswith("c:"):
+            return value
+        resolved = (_PROJECT_ROOT / raw).resolve()
+        return f"sqlite:///{resolved.as_posix()}"
 
     model_config = {"env_file": ".env", "env_file_encoding": "utf-8", "extra": "ignore"}
 

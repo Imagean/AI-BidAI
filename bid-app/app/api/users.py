@@ -2,7 +2,7 @@
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
-from app.api.auth import write_audit
+from app.core.audit import write_audit
 from app.core.deps import get_current_user, require_admin
 from app.core.security import hash_password
 from app.db.session import get_db

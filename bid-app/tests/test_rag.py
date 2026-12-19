@@ -76,19 +76,19 @@ def test_vector_store_upsert_query():
 
 def test_judge_rag_path():
     """tech 类要求走企业侧 RAG：命中 → partial/rag；未命中 → insufficient/rag。"""
-    from app.services.check import _judge_requirement
+    from app.services.check import judge_requirement
     from app.rag import reset_client, upsert
 
     reset_client()
     upsert("company", ["rt-1"], ["技术能力：具备智慧工地管理平台软件著作权及实施案例"], [{"kind": "cert", "name": "软著"}])
 
     req = type("R", (), dict(category="tech", judge_type="document", judge_value="", content="投标人须具备智慧工地管理平台相关软件能力", project_id=1))()
-    verdict, path, reason, evidence = _judge_requirement(req, [], [], None)
+    verdict, path, reason, evidence = judge_requirement(req, [], [], None)
     assert (verdict, path) == ("partial", "rag")
     assert "软著" in evidence or "技术能力" in evidence
 
     req2 = type("R", (), dict(category="tech", judge_type="document", judge_value="", content="完全无关的要求：提供月球岩石样本检测报告", project_id=1))()
-    verdict2, path2, _, _ = _judge_requirement(req2, [], [], None)
+    verdict2, path2, _, _ = judge_requirement(req2, [], [], None)
     assert (verdict2, path2) == ("insufficient", "rag")
 
 
@@ -138,12 +138,12 @@ def test_rag_degrades_when_chroma_down(monkeypatch):
     assert vs.upsert("company", ["x-1"], ["文本"]) is False
     assert vs.query("company", "任意") == []
 
-    from app.services.check import _judge_requirement
+    from app.services.check import judge_requirement
 
-    # 让 _judge_requirement 内的 rag_query 也走被 patch 的 get_client
+    # 让 judge_requirement 内的 rag_query 也走被 patch 的 get_client
     import app.rag as rag_pkg
 
     monkeypatch.setattr(rag_pkg.vector_store, "get_client", lambda: None)
     req = type("R", (), dict(category="tech", judge_type="document", judge_value="", content="任意技术要求", project_id=1))()
-    verdict, path, _, _ = _judge_requirement(req, [], [], None)
+    verdict, path, _, _ = judge_requirement(req, [], [], None)
     assert (verdict, path) == ("insufficient", "rag")

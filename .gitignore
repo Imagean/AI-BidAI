@@ -8,6 +8,7 @@ __pycache__/
 # Node
 node_modules/
 dist/
+dist_verify_*/
 
 # 环境与密钥
 .env

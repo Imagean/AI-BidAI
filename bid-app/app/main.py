@@ -83,7 +83,8 @@ def init_schema() -> None:
     """优先执行 Alembic 迁移；内存库（测试）直接 create_all；既有库自动 stamp 基线。
 
     旧版本数据库已用 create_all 建表、没有 alembic_version，直接 upgrade 会重复建表，
-    因此检测到应用表存在而版本表缺失时先 stamp 到 head。
+    因此检测到应用表存在而版本表缺失时先按当前模型幂等补齐缺列/唯一约束，再 stamp 到 head，
+    避免直接 stamp 绕过后续迁移（如 h3 定位列、i4 唯一索引、j5 任务归属列）。
     """
     if settings.DATABASE_URL == "sqlite://":
         Base.metadata.create_all(bind=engine)
@@ -101,8 +102,11 @@ def init_schema() -> None:
             has_version = inspector.has_table("alembic_version")
             has_app_tables = inspector.has_table("user") or inspector.has_table("tender_project")
         if has_app_tables and not has_version:
+            from app.db.schema_sync import ensure_legacy_schema
+
+            ensure_legacy_schema(engine)
             command.stamp(alembic_cfg, "head")
-            logger.info("检测到既有数据库，已写入 Alembic 基线版本")
+            logger.info("检测到既有数据库，已补齐结构并写入 Alembic 基线版本")
         else:
             command.upgrade(alembic_cfg, "head")
     except Exception as exc:  # noqa: BLE001 迁移失败回退建表，保证本地可启动

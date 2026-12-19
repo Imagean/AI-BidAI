@@ -1,4 +1,5 @@
 """文档解析与要求抽取服务（API 路由与异步任务共用）。"""
+import difflib
 import json
 import os
 import re
@@ -6,6 +7,7 @@ import tempfile
 from pathlib import Path
 
 from fastapi import HTTPException
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core import llm
@@ -27,13 +29,13 @@ CHAPTER_RE = re.compile(r"^第[一二三四五六七八九十百\d]+(?:章|部�
 SPECIAL_CHAPTERS = ("投标人须知前附表", "评标办法前附表")
 
 
-def _quality_path(file_path: str) -> Path:
+def quality_path(file_path: str) -> Path:
     return Path(str(file_path) + ".quality.json")
 
 
 def _write_quality(file_path: str, quality: dict) -> None:
     try:
-        _quality_path(file_path).write_text(json.dumps(quality, ensure_ascii=False, indent=2), encoding="utf-8")
+        quality_path(file_path).write_text(json.dumps(quality, ensure_ascii=False, indent=2), encoding="utf-8")
     except OSError:
         pass
 
@@ -77,6 +79,7 @@ def parse_tender_file_service(file_id: int, user, db: Session) -> dict:
     db.query(TenderChunk).filter(TenderChunk.file_id == file_id).delete()
     chunk_count, chars = 0, 0
     current_chapter = ""
+    collected_lines: list[str] = []
 
     def add_line(line: str, page_no: int) -> None:
         nonlocal chunk_count, chars, current_chapter
@@ -88,6 +91,7 @@ def parse_tender_file_service(file_id: int, user, db: Session) -> dict:
                     current_chapter = special
                     break
         db.add(TenderChunk(file_id=file_id, chapter=current_chapter, page_no=page_no, content=line[:2000]))
+        collected_lines.append(line)
         chunk_count += 1
         chars += len(line)
 
@@ -163,6 +167,14 @@ def parse_tender_file_service(file_id: int, user, db: Session) -> dict:
             }
         tender_file.parse_status = "done"
         db.commit()
+        if tender_file.file_type == "tender_doc":
+            # 解析完成即从招标文件正文回填项目编号/预算/递交截止/招标人（仅填空字段）
+            from app.models.tender import TenderProject
+            from app.services.project_meta import apply_project_meta
+
+            project = db.get(TenderProject, tender_file.project_id)
+            if apply_project_meta(db, project, "\n".join(collected_lines)):
+                db.commit()
     except Exception:  # noqa: BLE001
         db.rollback()
         tender_file.parse_status = "failed"
@@ -180,14 +192,20 @@ def parse_tender_file_service(file_id: int, user, db: Session) -> dict:
 
 
 # ---------- 2. 要求抽取（规则 + 分段 LLM） ----------
-REQ_FEATURE_RE = re.compile(r"须|应|具备|持有|提供|不得|超过|不低于|不少于|至少|★|▲|密封|盖章|份数")
+REQ_FEATURE_RE = re.compile(
+    r"须|应|具备|持有|提供|不得|超过|不低于|不少于|至少|★|▲|密封|盖章|份数"
+    r"|及以上|以上|及以下|以下|以内|注册资本|营业收入|总资产|员工人数|万元|亿元"
+)
 CATEGORY_RULES = [
     (r"资质|等级", "qualification"),
     (r"业绩|合同", "performance"),
-    (r"财务|资本|利润", "finance"),
+    (r"财务|资本|利润|营收|营业收入|总资产|员工|从业人员|人数", "finance"),
     (r"签|盖章|密封|份数", "formal"),
 ]
-NUMERIC_RE = re.compile(r"(?:不低于|不少于|不超过|超过|至少)\s*(\d+)|(\d+)\s*(?:个|项|家|份|年)")
+NUMERIC_RE = re.compile(
+    r"(?:不低于|不少于|不超过|超过|至少)\s*(?:人民币)?\s*(\d+(?:\.\d+)?)"
+    r"|(\d+(?:\.\d+)?)\s*(?:亿元|万元|元|个|项|家|份|年|人|名)(?:及以上|以上|及以下|以下)?"
+)
 DOCUMENT_RE = re.compile(r"提供|证书|证明|复印件|执照")
 STAR_RE = re.compile(r"★|▲")
 STAR_INFERRED_RE = re.compile(r"实质性|否决|无效标|拒绝")
@@ -328,6 +346,114 @@ def _llm_extract_requirements(chunks) -> list[dict] | None:
     return out if succeeded and out else ([] if succeeded else None)
 
 
+def _clause_similarity(a: str, b: str) -> float:
+    """两条要求原文的相似度（0~1），用于答疑条款覆盖旧条款的匹配。
+
+    答疑条款常在原条款基础上扩写/修订，故子串包含关系直接视为同一条款（覆盖）；
+    对非包含关系的短条款，字符相似度极易虚高（如"提供营业执照复印件"与
+    "提供资质证书复印件"≈0.8）会造成不可逆误删，故仅在双方足够长时才用相似度。
+    """
+    left = re.sub(r"\s+", "", a or "")
+    right = re.sub(r"\s+", "", b or "")
+    if not left or not right:
+        return 0.0
+    shorter = left if len(left) <= len(right) else right
+    if len(shorter) >= CLAUSE_SUBSTRING_MIN_LEN and (left in right or right in left):
+        return 1.0  # 足够长的子串/扩写关系：视为同一条款的修订
+    if len(left) < CLAUSE_MIN_MATCH_LEN or len(right) < CLAUSE_MIN_MATCH_LEN:
+        return 0.0  # 短句且非长子串：拒绝相似度判定，防短泛化条款误删
+    return difflib.SequenceMatcher(None, left, right).ratio()
+
+
+# 答疑条款与原文条款的相似度阈值：达到即视为"答疑覆盖了原条款"
+CLARIFICATION_OVERRIDE_RATIO = 0.6
+# 相似度覆盖的最小条款长度（低于此值只按完全相同匹配，防短句误删）
+CLAUSE_MIN_MATCH_LEN = 12
+# 子串包含判定的最小长度（"须加盖公章"等短泛化条款不应因子串关系被自动覆盖）
+CLAUSE_SUBSTRING_MIN_LEN = 8
+
+
+def merge_clarification_requirements(
+    db,
+    project_id: int,
+    file_id: int,
+    new_rows: list[dict],
+) -> int:
+    """澄清答疑文件的版本合并（PRD F3）：覆盖被修订的旧条款，返回被覆盖条数。
+
+    规则：
+    1. 同一项目的更早版本答疑文件条款整体作废（以最新版本为准）；
+    2. 本次答疑条款与招标/附件原条款高度相似时，原条款作废（由答疑条款取代）。
+    """
+    tender_file = db.get(TenderFile, file_id)
+    if tender_file is None or tender_file.file_type != "clarification":
+        return 0
+    if not new_rows:
+        # 本次未抽出任何条款时不得作废旧答疑条款，避免条款无替代直接丢失
+        return 0
+
+    files = db.query(TenderFile).filter(TenderFile.project_id == project_id).all()
+    older_clarification_ids = {
+        f.id
+        for f in files
+        if f.file_type == "clarification" and f.id != file_id and (f.version or 0) < (tender_file.version or 0)
+    }
+    existing = db.query(RequirementItem).filter(RequirementItem.project_id == project_id).all()
+    # 答疑覆盖原条款按 PRD F3 执行（人工确认/裁决保护仅作用于同一答疑文件重抽，
+    # 见 extract_requirements_service；招标原条款可被新答疑中的相似条款覆盖）。
+    superseded: set[int] = set()
+    for r in existing:
+        if r.file_id in older_clarification_ids:
+            superseded.add(r.id)
+            continue
+        # file_id 为空的孤儿条目/项目级条目不属于任何文件，禁止被答疑模糊匹配误删
+        if r.file_id is None or r.file_id == file_id:
+            continue
+        for row in new_rows:
+            if _clause_similarity(r.content, row.get("content", "")) >= CLARIFICATION_OVERRIDE_RATIO:
+                superseded.add(r.id)
+                break
+    if not superseded:
+        return 0
+    db.query(CheckResult).filter(CheckResult.requirement_id.in_(superseded)).delete(
+        synchronize_session=False
+    )
+    db.query(RequirementItem).filter(RequirementItem.id.in_(superseded)).delete(
+        synchronize_session=False
+    )
+    return len(superseded)
+
+
+def latest_file_version(db: Session, project_id: int, file_type: str) -> int:
+    """项目指定类型文件的当前最高版本（0 表示尚未上传）。"""
+    return (
+        db.query(func.max(TenderFile.version))
+        .filter(TenderFile.project_id == project_id, TenderFile.file_type == file_type)
+        .scalar()
+        or 0
+    )
+
+
+def _latest_clarification_extracted(db: Session, project_id: int, latest_version: int) -> bool:
+    """项目最高版本答疑文件是否已抽出条款（未抽取时允许继续处理旧版本，便于先补抽）。"""
+    latest_file = (
+        db.query(TenderFile)
+        .filter(
+            TenderFile.project_id == project_id,
+            TenderFile.file_type == "clarification",
+            TenderFile.version == latest_version,
+        )
+        .first()
+    )
+    if latest_file is None:
+        return False
+    return bool(
+        db.query(RequirementItem.id)
+        .filter(RequirementItem.project_id == project_id, RequirementItem.file_id == latest_file.id)
+        .first()
+    )
+
+
 def extract_requirements_service(file_id: int, user, db: Session) -> dict:
     """抽取文件要求项并写入要求库（含关联法规与任务同步）。"""
     from app.core.audit import write_audit
@@ -336,6 +462,18 @@ def extract_requirements_service(file_id: int, user, db: Session) -> dict:
     if tender_file is None:
         raise HTTPException(status_code=404, detail="文件不存在")
     project_id = tender_file.project_id
+    # 旧版答疑重抽时允许补抽本文件条款，但绝不触发“作废其他文件/更早版本条款”的覆盖逻辑：
+    # 否则重抽 v1 会误删最新版本 v2 及招标原条款。最新版已抽取时仍直接拒绝（维持原契约）。
+    skip_clarification_merge = False
+    if tender_file.file_type == "clarification":
+        latest_version = latest_file_version(db, project_id, "clarification")
+        if (tender_file.version or 0) < latest_version:
+            if _latest_clarification_extracted(db, project_id, latest_version):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"该答疑文件为旧版本 v{tender_file.version}，请先解析并抽取最新版本 v{latest_version}",
+                )
+            skip_clarification_merge = True
     chunks = db.query(TenderChunk).filter(TenderChunk.file_id == file_id).order_by(TenderChunk.id).all()
     # 仅删除本文件旧要求及其对应的检查结果（保留其他文件已确认结果）；所有写操作延后到抽取成功后
     old_req_ids = [
@@ -344,14 +482,35 @@ def extract_requirements_service(file_id: int, user, db: Session) -> dict:
         .filter(RequirementItem.project_id == project_id, RequirementItem.file_id == file_id)
         .all()
     ]
+    # 答疑文件重抽时保护人工确认/人工裁决过的旧要求（同文件同样保留）；
+    # 招标/附件文件按既有契约整文件替换（接受重新抽取结果）。
+    protected_items: list[RequirementItem] = []
+    if old_req_ids and tender_file.file_type == "clarification":
+        confirmed_ids = {
+            rid
+            for (rid,) in db.query(RequirementItem.id)
+            .filter(RequirementItem.id.in_(old_req_ids), RequirementItem.confirmed.is_(True))
+            .all()
+        }
+        human_ids = {
+            rid
+            for (rid,) in db.query(CheckResult.requirement_id)
+            .filter(CheckResult.requirement_id.in_(old_req_ids), CheckResult.human_confirmed.is_(True))
+            .all()
+        }
+        protected_ids = confirmed_ids | human_ids
+        protected_items = db.query(RequirementItem).filter(RequirementItem.id.in_(protected_ids)).all()
+        old_req_ids = [rid for rid in old_req_ids if rid not in protected_ids]
 
     seen_quotes: set[str] = set()
-    # 编号在项目内延续，避免多文件条目的 R 编号重复
+    # 编号在项目内延续，避免多文件条目的 R 编号重复（保留的受保护条款也占用编号）
     seq = 0
-    for (existing_no,) in db.query(RequirementItem.item_no).filter(
-        RequirementItem.project_id == project_id,
-        RequirementItem.file_id != file_id,
+    deletable_ids = set(old_req_ids)
+    for rid, existing_no in db.query(RequirementItem.id, RequirementItem.item_no).filter(
+        RequirementItem.project_id == project_id
     ).all():
+        if rid in deletable_ids:
+            continue
         digits = re.sub(r"\D", "", existing_no or "")
         if digits:
             seq = max(seq, int(digits))
@@ -416,15 +575,38 @@ def extract_requirements_service(file_id: int, user, db: Session) -> dict:
             }
         )
 
-    # 抽取成功后再落库：事务内仅替换本文件要求与对应检查结果
+    # 受保护的人工确认条款不被新抽取出的相同/相似条款重复覆盖。
+    # 注意：merge（答疑覆盖招标原条款）必须基于全量抽取结果 new_rows 判断哪些原条款被取代，
+    # 否则被 kept_rows 过滤掉的相似行会导致招标原条款未作废、澄清条款又未插入，新旧条款共存冲突。
+    merge_rows = list(new_rows)
+    if protected_items and new_rows:
+        protected_norms = {re.sub(r"\s+", "", item.content or "") for item in protected_items}
+        kept_rows = []
+        for row in new_rows:
+            norm = re.sub(r"\s+", "", row["content"] or "")
+            if norm in protected_norms or any(
+                _clause_similarity(row["content"], item.content) >= CLARIFICATION_OVERRIDE_RATIO
+                for item in protected_items
+            ):
+                continue
+            kept_rows.append(row)
+        new_rows = kept_rows
+
+    # 抽取成功后再落库：事务内仅替换本文件（非受保护）要求与对应检查结果；
+    # 答疑文件抽出为空时保留旧条款（docs/05 §4.3：空抽取不作废旧答疑）
     try:
-        if old_req_ids:
+        if old_req_ids and not (tender_file.file_type == "clarification" and not new_rows):
             db.query(CheckResult).filter(CheckResult.requirement_id.in_(old_req_ids)).delete(
                 synchronize_session=False
             )
             db.query(RequirementItem).filter(RequirementItem.id.in_(old_req_ids)).delete(
                 synchronize_session=False
             )
+        merged = (
+            0
+            if skip_clarification_merge
+            else merge_clarification_requirements(db, project_id, file_id, merge_rows)
+        )
         count_added = 0
         for row in new_rows:
             db.add(RequirementItem(project_id=project_id, file_id=file_id, **row))
@@ -435,5 +617,11 @@ def extract_requirements_service(file_id: int, user, db: Session) -> dict:
         raise
     sync_tender_chunks(db, project_id)  # 招标侧切片入向量库（失败静默）
     sync_project_tasks(db, project_id)  # 生成"确认抽取要求"待办
+    from app.models.tender import TenderProject
+    from app.services.project_meta import fill_project_meta_from_sources
+
+    project = db.get(TenderProject, project_id)
+    if fill_project_meta_from_sources(db, project):
+        db.commit()
     write_audit(db, user, "create", "requirement_item", f"抽取要求 {count_added} 条（mode={mode}，文件 {file_id}）")
-    return {"count": count_added, "mode": mode}
+    return {"count": count_added, "mode": mode, "merged": merged}

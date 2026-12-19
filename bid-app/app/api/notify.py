@@ -4,21 +4,12 @@ from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.core.deps import get_current_user
+from app.core.ownership import filter_by_owner
 from app.db.session import get_db
 from app.models.tender import Notice
 from app.models.user import User
 from app.schemas.common import ApiResponse
-
 router = APIRouter(prefix="/api/notices", tags=["notices"])
-
-
-def push_notice(db: Session, user_id: int | None, title: str, content: str = "", level: str = "info") -> None:
-    """通知生成统一入口（业务事件处调用；失败不阻断主流程）。"""
-    try:
-        db.add(Notice(user_id=user_id, title=title, content=content, level=level))
-        db.commit()
-    except Exception:  # noqa: BLE001
-        db.rollback()
 
 
 @router.get("", response_model=ApiResponse)
@@ -77,15 +68,15 @@ def generate_reminders(days: int = 7, user: User = Depends(get_current_user), db
 
     today = date.today()
     horizon = today + timedelta(days=days)
-    projects = (
-        db.query(TenderProject)
-        .filter(TenderProject.submit_deadline.isnot(None), TenderProject.submit_deadline >= today, TenderProject.submit_deadline <= horizon)
-        .all()
+    q = db.query(TenderProject).filter(
+        TenderProject.submit_deadline.isnot(None), TenderProject.submit_deadline >= today, TenderProject.submit_deadline <= horizon
     )
+    # 归属隔离：普通用户仅扫描本人项目（无主项目不展示）
+    projects = filter_by_owner(q, TenderProject.owner_id, user).all()
     created = 0
     for p in projects:
         title = f"递交截止提醒：{p.name}"
-        if db.query(Notice).filter(Notice.title == title).first():
+        if db.query(Notice).filter(Notice.title == title, Notice.user_id == user.id).first():
             continue
         left = (p.submit_deadline - today).days
         level = "danger" if left <= 2 else "warning" if left <= 5 else "info"

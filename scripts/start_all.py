@@ -18,6 +18,8 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -59,6 +61,34 @@ def port_in_use(port: int) -> bool:
             if sock.connect_ex((host, port)) == 0:
                 return True
     return False
+
+
+def service_healthy(port: int) -> bool:
+    """HTTP 探活（不仅是端口监听）：后端探 /health，前端探 /；5xx/连接失败视为 DOWN。"""
+    base = "http://localhost" if port == 5173 else "http://127.0.0.1"
+    paths = ("/",) if port == 5173 else ("/health", "/")
+    for path in paths:
+        try:
+            with urllib.request.urlopen(f"{base}:{port}{path}", timeout=2) as resp:
+                if resp.status < 500:
+                    return True
+        except urllib.error.HTTPError as exc:
+            if exc.code < 500:
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _log_tail(name: str, lines: int = 4) -> str:
+    path = LOG_DIR / f"{name}.err.log"
+    if not path.exists():
+        return ""
+    try:
+        content = path.read_text(encoding="utf-8", errors="ignore").strip().splitlines()
+    except OSError:
+        return ""
+    return "\n".join(f"    {line}" for line in content[-lines:])
 
 
 def _load_pids() -> dict[str, int]:
@@ -118,13 +148,27 @@ def start(no_worker: bool = False, include_local: bool = False) -> int:
             print(f"[启动] worker（pid {pid}），日志 logs/worker.out.log")
 
     _save_pids(pids)
-    time.sleep(8)
-    print("\n服务状态：")
+    # 等待服务 HTTP 就绪（最多 20s），避免刚打印 UP 实际尚未可用
+    deadline = time.time() + 20
+    status: dict[str, bool] = {}
+    while time.time() < deadline:
+        status = {svc["name"]: service_healthy(svc["port"]) for svc in svc_list}
+        if all(status.values()):
+            break
+        time.sleep(1)
+    print("\n服务状态（HTTP 探活）：")
+    failed = []
     for svc in svc_list:
-        print(f"  {svc['name']:<14} {svc['port']:>5}  {'UP' if port_in_use(svc['port']) else 'DOWN'}")
+        healthy = status.get(svc["name"], False)
+        print(f"  {svc['name']:<14} {svc['port']:>5}  {'UP' if healthy else 'DOWN'}")
+        if not healthy:
+            failed.append(svc["name"])
+            tail = _log_tail(svc["name"])
+            if tail:
+                print(f"    最近错误日志（logs/{svc['name']}.err.log）：\n{tail}")
     print("\n前端入口：http://localhost:5173（admin / admin123）")
     print("停止服务：python scripts/start_all.py --stop")
-    return 0
+    return 1 if failed else 0
 
 
 def _pid_alive(pid: int) -> bool:

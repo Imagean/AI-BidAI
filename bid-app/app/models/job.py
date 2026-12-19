@@ -40,6 +40,9 @@ class TaskJob(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     task_type: Mapped[str] = mapped_column(String(64), index=True)
+    # 任务归属：入队时由服务端固化，作为 get_task 授权的唯一可信来源（不信任 payload.user_id）。
+    # nullable 兼容历史行与系统任务；NULL 表示不归属任何普通用户（仅管理员可见）。
+    owner_user_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     payload_json: Mapped[str] = mapped_column(Text, default="{}")
     status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
     # pending/running/success/failed/cancelled

@@ -9,14 +9,15 @@ import re
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
+from app.core.audit import write_audit
 from app.core.config import get_settings
 from app.core.deps import get_current_user
 from app.core.llm import llm_chat, parse_llm_array
 from app.db.session import get_db
 from app.models.bidding import RequirementConflict, RequirementItem
-from app.models.tender import TenderProject
 from app.models.user import User
 from app.schemas.common import ApiResponse
+from app.services.project_access import get_project
 
 router = APIRouter(prefix="/api", tags=["conflict"])
 settings = get_settings()
@@ -54,8 +55,10 @@ def detect_conflicts_rule(requirements: list[RequirementItem]) -> list[dict]:
             m = re.search(pattern, text)
             if not m:
                 continue
-            raw_value = float(m.group(1))
-            unit = m.group(2) or ""
+            groups = m.groups()
+            raw_value = float(groups[0])
+            # 部分主题（预付款比例/业绩数量）正则只有一个捕获组，按实际组数取单位避免 IndexError
+            unit = (groups[1] or "") if len(groups) > 1 else ""
             norm = _normalize(unit, raw_value, kind)
             buckets.setdefault(topic, []).append(
                 {
@@ -120,8 +123,7 @@ def _detect_conflicts_llm(requirements: list[RequirementItem]) -> list[dict]:
 @router.post("/projects/{project_id}/conflicts/detect", response_model=ApiResponse)
 def detect_conflicts(project_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """执行冲突检测（规则 + 可选 LLM），结果落库并返回。"""
-    if db.get(TenderProject, project_id) is None:
-        raise HTTPException(status_code=404, detail="项目不存在")
+    get_project(db, project_id, user)
     requirements = db.query(RequirementItem).filter(RequirementItem.project_id == project_id).all()
     if not requirements:
         raise HTTPException(status_code=400, detail="该项目尚无抽取的要求，请先抽取要求")
@@ -145,16 +147,13 @@ def detect_conflicts(project_id: int, user: User = Depends(get_current_user), db
             )
         )
     db.commit()
-    from app.api.auth import write_audit
-
     write_audit(db, user, "run", "requirement_conflict", f"项目 {project_id} 冲突检测：{len(conflicts)} 处")
     return ApiResponse(data={"count": len(conflicts), "conflicts": conflicts, "mode": "llm+rule" if settings.LLM_API_KEY else "rule"})
 
 
 @router.get("/projects/{project_id}/conflicts", response_model=ApiResponse)
 def list_conflicts(project_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    if db.get(TenderProject, project_id) is None:
-        raise HTTPException(status_code=404, detail="项目不存在")
+    get_project(db, project_id, user)
     rows = db.query(RequirementConflict).filter(RequirementConflict.project_id == project_id).order_by(RequirementConflict.id).all()
     return ApiResponse(
         data={

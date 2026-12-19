@@ -8,18 +8,30 @@
         <el-button type="primary" :disabled="!pid" :loading="running" @click="runCheck">运行自查</el-button>
         <el-button type="success" plain :disabled="!pid" :loading="asyncLoading" @click="runAsyncCheck">后台执行</el-button>
         <el-button :disabled="!pid" @click="loadReport">刷新报告</el-button>
-        <el-button type="danger" plain :disabled="!pid || !items.length" @click="openSign">确认签发报告</el-button>
-        <el-tag v-if="signed" type="success" size="small">
-          已签发 v{{ signed.version }} · {{ signed.signed_by }} · {{ signed.model_name }}
+        <el-button type="danger" plain :disabled="!pid || !items.length" @click="openSign">
+          {{ signStage ? '确认签发（流水线）' : '确认签发报告' }}
+        </el-button>
+        <el-tag v-if="signed" :type="signed.stale ? 'warning' : 'success'" size="small">
+          已签发 v{{ signed.version }} · {{ signed.signed_by }} · {{ signed.model_name }}{{ signed.stale ? ' · 当前结果已变更' : '' }}
         </el-tag>
         <el-button
-          v-if="pending.length || progress?.status === 'waiting_human'"
+          v-if="pending.length || signStage || progress?.status === 'waiting_human'"
           type="warning"
           :loading="pendingLoading"
           @click="openPending"
-        >继续人工裁决{{ pending.length ? `（${pending.length}）` : '' }}</el-button>
+        >{{ signStage ? '继续签发' : `继续人工裁决${pending.length ? `（${pending.length}）` : ''}` }}</el-button>
       </div>
     </el-card>
+
+    <el-alert
+      v-if="signed?.stale"
+      style="margin-top: 12px"
+      type="warning"
+      :closable="false"
+      show-icon
+      title="已签发版本与当前结果不一致"
+      :description="`当前页面展示的是最新自查结果，已签发 v${signed.version} 快照仍保留旧结论；请复核后重新签发以生成新版本。`"
+    />
 
     <el-alert
       v-if="disclaimer"
@@ -31,6 +43,16 @@
       :description="disclaimer"
     />
 
+    <el-alert
+      v-if="conclusion?.text"
+      style="margin-top: 12px"
+      :type="conclusionAlertType"
+      :closable="false"
+      show-icon
+      :title="`总体结论（风险等级：${conclusion.risk_label || '-'}）`"
+      :description="conclusion.text"
+    />
+
     <el-card v-if="running || (progress && progress.status !== 'idle')" style="margin-top: 12px" header="自查流水线进度">
       <el-steps :active="stageIndex" finish-status="success" simple>
         <el-step title="装配" />
@@ -39,6 +61,7 @@
         <el-step title="人工裁决" />
         <el-step title="引用校验" />
         <el-step title="报告生成" />
+        <el-step title="签发" />
       </el-steps>
       <el-progress
         :percentage="progress?.percent || 0"
@@ -52,18 +75,22 @@
         <el-tag type="warning" size="small">部分 {{ progress?.partial || 0 }}</el-tag>
         <el-tag type="danger" size="small">不符 {{ progress?.fail || 0 }}</el-tag>
         <el-tag type="info" size="small">证据不足 {{ progress?.insufficient || 0 }}</el-tag>
-        <el-tag v-if="progress?.status === 'waiting_human'" type="warning" effect="dark" size="small">等待人工裁决</el-tag>
+        <el-tag v-if="progress?.status === 'waiting_human'" type="warning" effect="dark" size="small">
+          {{ progress?.stage === 'sign' ? '等待人工签发' : '等待人工裁决' }}
+        </el-tag>
         <el-tag v-if="progress?.status === 'failed'" type="danger" size="small">{{ progress?.error || '执行失败' }}</el-tag>
       </div>
     </el-card>
 
     <el-alert
-      v-if="interrupted"
+      v-if="interrupted || signStage"
       style="margin-top: 12px"
       type="warning"
       :closable="false"
-      title="流水线已中断：存在证据不足项，等待人工裁决"
-      description="LangGraph 流水线在人工裁决节点 interrupt，请在下方对话框逐条裁决后恢复执行。"
+      :title="signStage ? '流水线已中断：等待人工确认签发' : '流水线已中断：存在证据不足项，等待人工裁决'"
+      :description="signStage
+        ? '报告已生成并落库，请点击「确认签发（流水线）」完成签发并结束流水线，或点击「继续签发」恢复。'
+        : 'LangGraph 流水线在人工裁决节点 interrupt，请在下方对话框逐条裁决后恢复执行。'"
       show-icon
     />
 
@@ -73,6 +100,19 @@
       <el-col :span="6"><el-card class="stat"><div class="num fail">{{ summary.fail ?? 0 }}</div><div class="lbl">不符合</div></el-card></el-col>
       <el-col :span="6"><el-card class="stat"><div class="num insufficient">{{ summary.insufficient ?? 0 }}</div><div class="lbl">证据不足</div></el-card></el-col>
     </el-row>
+
+    <el-card v-if="missingWarnings.length" style="margin-top: 12px" :header="`缺项预警（${missingWarnings.length}）`">
+      <el-table :data="missingWarnings" size="small" max-height="260">
+        <el-table-column prop="item_no" label="编号" width="70" />
+        <el-table-column prop="content" label="条款要求" min-width="220" show-overflow-tooltip />
+        <el-table-column label="判定" width="110">
+          <template #default="{ row }">
+            <el-tag :type="VERDICT[row.verdict]?.type || 'info'" size="small">{{ VERDICT[row.verdict]?.label || row.verdict }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column prop="reason" label="原因" min-width="200" show-overflow-tooltip />
+      </el-table>
+    </el-card>
 
     <el-card style="margin-top: 12px" header="检查明细">
       <el-table :data="items" v-loading="loading">
@@ -89,12 +129,14 @@
         <el-table-column label="招标文件引用" min-width="200">
           <template #default="{ row }">
             <el-tooltip :content="row.tender_quote || '无'" placement="top"><span class="quote">{{ row.tender_quote || '-' }}</span></el-tooltip>
+            <el-tag v-if="row.tender_page" size="small" type="info" style="margin-left: 4px">P{{ row.tender_page }}</el-tag>
             <el-button v-if="row.file_id && row.tender_quote" link type="primary" size="small" @click="openPdf(row)">查看原文</el-button>
           </template>
         </el-table-column>
         <el-table-column label="我方证据" min-width="180">
           <template #default="{ row }">
             <el-tooltip :content="row.company_evidence || '无'" placement="top"><span class="quote">{{ row.company_evidence || '-' }}</span></el-tooltip>
+            <el-tag v-if="row.company_material" size="small" type="success" style="margin-left: 4px">{{ row.company_material }}</el-tag>
           </template>
         </el-table-column>
         <el-table-column prop="law_citation" label="法条依据" min-width="150" show-overflow-tooltip />
@@ -194,7 +236,7 @@
         <el-button type="primary" :loading="resuming" @click="submitResume">提交裁决并恢复流水线</el-button>
       </template>
     </el-dialog>
-    <el-dialog v-model="signDialog" title="确认签发自查报告" width="540px">
+    <el-dialog v-model="signDialog" :title="signStage ? '流水线签发确认' : '确认签发自查报告'" width="540px">
       <el-alert
         type="warning"
         :closable="false"
@@ -244,8 +286,9 @@ const progress = ref(null)
 const asyncJob = ref(null)
 const asyncLoading = ref(false)
 let asyncTimer = null
+let checkTimer = null
 const TASK_STATUS = { pending: '排队中', running: '执行中', success: '已完成', failed: '已失败', cancelled: '已取消' }
-const PROGRESS_STAGES = ['prepare', 'llm', 'judge', 'confirm', 'verify', 'persist', 'done']
+const PROGRESS_STAGES = ['prepare', 'llm', 'judge', 'confirm', 'verify', 'persist', 'sign', 'done']
 const stageIndex = computed(() => Math.max(0, PROGRESS_STAGES.indexOf(progress.value?.stage || 'prepare')))
 const priceForm = ref({ amount: null, amount_cn: '' })
 const priceResult = ref(null)
@@ -272,13 +315,23 @@ const pdfLoading = ref(false)
 const pdfQuote = ref('')
 const signed = ref(null)
 const disclaimer = ref('')
+const conclusion = ref(null)
+const missingWarnings = ref([])
+const signStage = ref(false)
 const signDialog = ref(false)
 const signNote = ref('')
 const signLoading = ref(false)
 const signedModelHint = ref('rules')
+const conclusionAlertType = computed(() => {
+  const level = conclusion.value?.risk_level
+  if (level === 'high') return 'error'
+  if (level === 'medium') return 'warning'
+  return 'success'
+})
 let pdfDoc = null
 let pdfFileId = null
 let pdfjsLib = null
+let signoffSummary = null
 
 const undecidedCount = computed(() => pending.value.filter((r) => !r.decision).length)
 
@@ -297,14 +350,32 @@ const STAGE = {
   ready: '待递交',
   submitted: '已递交',
 }
-const fmtPath = (p) => (Array.isArray(p) ? p.join(' → ') : p || '-')
+const PATH_LABEL = { calc: '规则计算', rag: '检索', llm: 'LLM判定', human: '人工' }
+const fmtPath = (p) => {
+  if (Array.isArray(p)) return p.map((x) => PATH_LABEL[x] || x).join(' → ')
+  return p ? PATH_LABEL[p] || p : '-'
+}
 
 async function loadProjects() {
-  const data = await request.get('/projects', { params: { page_size: 100 } })
+  // 符合性自查需要「已上传招标文档 且 已抽取到要求」的项目：
+  // 有文档但零要求的项目选进去只会撞「该项目尚无抽取的要求」红字提示，故在下拉框层面就排除。
+  const data = await request.get('/projects', {
+    params: { page_size: 100, has_tender_doc: true, has_requirements: true },
+  })
   projects.value = data.items
 }
 
 function onProjectChange() {
+  // 切换/清空项目时停掉上一项目的轮询，否则旧定时器会用新的 pid 拼 URL，
+  // 把旧项目进度写进新项目、并用旧响应覆盖 summary/items（串线）。
+  clearInterval(checkTimer)
+  checkTimer = null
+  clearInterval(asyncTimer)
+  asyncTimer = null
+  running.value = false
+  asyncLoading.value = false
+  progress.value = null
+  asyncJob.value = null
   summary.value = null
   items.value = []
   prechecks.value = []
@@ -313,6 +384,10 @@ function onProjectChange() {
   dialogVisible.value = false
   signed.value = null
   disclaimer.value = ''
+  conclusion.value = null
+  missingWarnings.value = []
+  signStage.value = false
+  signoffSummary = null
   loadReport()
   loadPending()
   loadPrechecks()
@@ -322,18 +397,25 @@ function onProjectChange() {
 }
 
 async function runCheck() {
+  const target = pid.value
   running.value = true
   progress.value = { status: 'running', stage: 'prepare', total: 0, done: 0, pass: 0, partial: 0, fail: 0, insufficient: 0, percent: 0 }
-  const timer = setInterval(async () => {
-    try {
-      progress.value = await request.get(`/projects/${pid.value}/check/progress`)
-    } catch {
-      /* 轮询失败不打断执行 */
-    }
+  clearInterval(checkTimer)
+  checkTimer = setInterval(() => {
+    refreshProgress(target)
   }, 600)
   try {
-    const data = await request.post(`/projects/${pid.value}/check/run`, { require_confirmation: true }, { timeout: 300000 })
+    const data = await request.post(
+      `/projects/${target}/check/run`,
+      { require_confirmation: true, require_signoff: true },
+      { timeout: 300000 },
+    )
+    if (pid.value !== target) return  // 已切换项目：丢弃过期响应
     if (data.interrupted) {
+      if (data.stage === 'signoff') {
+        openSignoffInterrupt(data)
+        return
+      }
       interrupted.value = true
       pending.value = (data.pending_items || []).map((r) => ({ ...r, decision: null, note: '' }))
       summary.value = null
@@ -342,29 +424,47 @@ async function runCheck() {
       return
     }
     interrupted.value = false
+    signStage.value = false
     summary.value = data
     const warn = data.verify_warnings ? `，${data.verify_warnings} 条引用校验告警` : ''
     ElMessage.success(`自查完成：符合 ${data.pass} / 部分 ${data.partial} / 不符 ${data.fail} / 证据不足 ${data.insufficient}${warn}`)
     loadReport()
   } finally {
-    clearInterval(timer)
+    clearInterval(checkTimer)
+    checkTimer = null
+    if (pid.value !== target) return  // 切项目后由 onProjectChange 负责收口，不覆盖新项目状态
     running.value = false
-    try {
-      progress.value = await request.get(`/projects/${pid.value}/check/progress`)
-    } catch {
-      /* 忽略 */
-    }
+    await refreshProgress(target)
   }
+}
+
+function openSignoffInterrupt(data) {
+  interrupted.value = false
+  pending.value = []
+  dialogVisible.value = false
+  signStage.value = true
+  if (data.summary) summary.value = data.summary
+  signNote.value = ''
+  signDialog.value = true
+  loadReport()
+  ElMessage.warning('自查报告已生成，请人工确认签发')
 }
 
 async function loadPending() {
   if (!pid.value) return
   try {
     const data = await request.get(`/projects/${pid.value}/check/pending`)
-    if (data.active && Array.isArray(data.pending_items) && data.pending_items.length) {
+    if (data.active && data.stage === 'signoff') {
+      signStage.value = true
+      signoffSummary = data.summary || null
+      pending.value = []
+      interrupted.value = false
+    } else if (data.active && Array.isArray(data.pending_items) && data.pending_items.length) {
+      signStage.value = false
       pending.value = data.pending_items.map((r) => ({ ...r, decision: null, note: '' }))
       interrupted.value = true
     } else {
+      signStage.value = false
       pending.value = []
     }
   } catch {
@@ -376,8 +476,14 @@ async function openPending() {
   pendingLoading.value = true
   try {
     await loadPending()
+    if (signStage.value) {
+      if (signoffSummary) summary.value = signoffSummary
+      signNote.value = ''
+      signDialog.value = true
+      return
+    }
     if (!pending.value.length) {
-      ElMessage.warning('没有可恢复的中断（服务重启后中断会失效），请重新运行自查')
+      ElMessage.info('当前没有可恢复的中断；若是后台任务，请直接在下方检查明细表人工裁决')
       return
     }
     dialogVisible.value = true
@@ -409,40 +515,54 @@ async function submitResume() {
     interrupted.value = false
     dialogVisible.value = false
     pending.value = []
+    loadReport()
+    if (data.interrupted && data.stage === 'signoff') {
+      openSignoffInterrupt(data)
+      return
+    }
+    signStage.value = false
     summary.value = data
     ElMessage.success(`裁决已生效，流水线恢复完成：符合 ${data.pass} / 部分 ${data.partial} / 不符 ${data.fail}${data.verify_warnings ? `，${data.verify_warnings} 条引用校验告警` : ''}`)
-    loadReport()
-    try {
-      progress.value = await request.get(`/projects/${pid.value}/check/progress`)
-    } catch {
-      /* 忽略 */
-    }
+    await refreshProgress()
   } finally {
     resuming.value = false
   }
 }
 
 async function runAsyncCheck() {
+  const target = pid.value
   asyncLoading.value = true
   try {
-    asyncJob.value = await request.post(`/projects/${pid.value}/check/run-async`)
-    ElMessage.success(`已提交后台任务 #${asyncJob.value.id}，由 worker 异步执行`)
+    const submitted = await request.post(`/projects/${target}/check/run-async`)
+    if (pid.value !== target) return  // 已切换项目：丢弃提交响应
+    asyncJob.value = submitted
+    ElMessage.success(`已提交后台任务 #${submitted.id}，由 worker 异步执行`)
     clearInterval(asyncTimer)
     asyncTimer = setInterval(async () => {
       if (!asyncJob.value) return
+      const jobId = asyncJob.value.id
       try {
-        const job = await request.get(`/jobs/${asyncJob.value.id}`)
+        const job = await request.get(`/jobs/${jobId}`)
+        if (pid.value !== target) return  // 切项目后旧任务回调不得写进新项目
         asyncJob.value = job
-        progress.value = await request.get(`/projects/${pid.value}/check/progress`)
+        await refreshProgress(target)
         if (['success', 'failed', 'cancelled'].includes(job.status)) {
           clearInterval(asyncTimer)
+          asyncTimer = null
           if (job.status === 'success') {
             const result = job.result || {}
             summary.value = result
-            ElMessage.success(
-              `后台自查完成：符合 ${result.pass || 0} / 部分 ${result.partial || 0} / 不符 ${result.fail || 0} / 证据不足 ${result.insufficient || 0}`,
-            )
+            if (result.waiting_human) {
+              ElMessage.warning(
+                `后台自查完成：有 ${result.insufficient || 0} 项证据不足待人工裁决，请到检查明细表逐条处理`,
+              )
+            } else {
+              ElMessage.success(
+                `后台自查完成：符合 ${result.pass || 0} / 部分 ${result.partial || 0} / 不符 ${result.fail || 0} / 证据不足 ${result.insufficient || 0}`,
+              )
+            }
             loadReport()
+            loadPending()
           } else if (job.status === 'failed') {
             ElMessage.error(`后台任务失败：${job.error || '未知错误'}`)
           }
@@ -452,11 +572,14 @@ async function runAsyncCheck() {
       }
     }, 1000)
   } finally {
-    asyncLoading.value = false
+    if (pid.value === target) asyncLoading.value = false
   }
 }
 
-onUnmounted(() => clearInterval(asyncTimer))
+onUnmounted(() => {
+  clearInterval(asyncTimer)
+  clearInterval(checkTimer)
+})
 
 async function loadReport() {
   if (!pid.value) return
@@ -467,8 +590,9 @@ async function loadReport() {
     if (data.summary) summary.value = data.summary
     signed.value = data.signed || null
     disclaimer.value = data.disclaimer || ''
-    signedModelHint.value =
-      signed.value?.model_name || ((data.items || []).some((i) => i.judge_path === 'llm') ? 'gateway' : 'rules')
+    conclusion.value = data.conclusion || null
+    missingWarnings.value = data.missing_warnings || []
+    signedModelHint.value = data.model_name || 'rules'
   } finally {
     loading.value = false
   }
@@ -482,6 +606,32 @@ function openSign() {
 async function confirmSign() {
   signLoading.value = true
   try {
+    if (signStage.value) {
+      const data = await request.post(
+        `/projects/${pid.value}/check/resume`,
+        { decisions: { action: 'sign', note: signNote.value } },
+        { timeout: 300000 }
+      )
+      // 签发确认后图可能再次 interrupt 到 signoff，需重新打开而非关闭弹窗
+      if (data.interrupted && data.stage === 'signoff') {
+        signDialog.value = false
+        openSignoffInterrupt(data)
+        return
+      }
+      signStage.value = false
+      signoffSummary = null
+      signDialog.value = false
+      summary.value = data
+      ElMessage.success(
+        data.report_version
+          ? `已确认签发自查报告 v${data.report_version}（模型：${data.model_name || '-'}）`
+          : '已确认签发自查报告'
+      )
+      await loadReport()
+      loadPending()
+      await refreshProgress()
+      return
+    }
     const data = await request.post(
       `/projects/${pid.value}/check/sign`,
       { note: signNote.value },
@@ -495,10 +645,22 @@ async function confirmSign() {
   }
 }
 
+async function refreshProgress(target = pid.value) {
+  try {
+    const data = await request.get(`/projects/${target}/check/progress`)
+    if (pid.value !== target) return  // 响应到达时已切换项目：丢弃，避免写进新项目
+    progress.value = data
+  } catch {
+    /* 进度刷新失败不影响主流程 */
+  }
+}
+
 async function override(row, verdict) {
   await request.patch(`/check/results/${row.id}`, { verdict })
   ElMessage.success('人工裁决已保存')
-  loadReport()
+  await loadReport()
+  loadPending()
+  await refreshProgress()
 }
 
 async function loadPrechecks() {
@@ -659,7 +821,7 @@ async function openPdf(row) {
       pdfFileId = row.file_id
       pdfPages.value = pdfDoc.numPages
     }
-    await gotoPage(Math.min(Math.max(row.source_page || 1, 1), pdfPages.value))
+    await gotoPage(Math.min(Math.max(row.tender_page || row.source_page || 1, 1), pdfPages.value))
   } catch (err) {
     pdfVisible.value = false
     pdfDoc = null
@@ -676,7 +838,7 @@ async function openTextChunk(row) {
     const quote = (row.tender_quote || '').trim().slice(0, 20)
     const hit =
       (quote && chunks.find((c) => (c.content || '').includes(quote))) ||
-      chunks.find((c) => c.page_no === row.source_page) ||
+      chunks.find((c) => c.page_no === (row.tender_page || row.source_page)) ||
       chunks[0]
     textTitle.value = `招标文件原文（Word）· ${row.item_no}`
     textContent.value = hit ? `${hit.chapter ? `【${hit.chapter}】\n` : ''}${hit.content}` : '未找到对应的原文切片'

@@ -33,6 +33,15 @@ def process_one(worker_id: str) -> int | None:
     if job is None:
         return None
     job_id, task_type, payload = job["id"], job["task_type"], job.get("payload") or {}
+    owner_user_id = job.get("owner_user_id")
+    if owner_user_id is None:
+        # 无归属任务不信任 payload.user_id：直接置为失败，不重试（docs/06 §3.6）
+        error = "任务缺少服务端固化的归属（owner_user_id），拒绝执行"
+        queue.fail(job_id, error)
+        logger.warning("任务 #%s %s", job_id, error)
+        return job_id
+    # 执行身份以服务端固化的任务归属为准，覆盖 payload 中的 user_id
+    payload = {**payload, "user_id": owner_user_id}
     handler = HANDLERS.get(task_type)
     logger.info("领取任务 #%s %s（第 %s 次尝试）", job_id, task_type, job["attempts"])
     try:

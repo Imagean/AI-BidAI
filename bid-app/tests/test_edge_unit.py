@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.api.bidding import _aggregate_agent_stats
+from app.services.agent_stats import aggregate_agent_stats as _aggregate_agent_stats
 from app.core.money import amount_band as _amount_band
 from app.core.money import parse_amount_wan as _amount_wan
 
@@ -108,7 +108,7 @@ def test_agent_stats_sorted_by_calls_desc():
 
 # ---------- 引用校验状态（PDF 定位依赖 source_page/file_id） ----------
 def test_verify_citation_states():
-    from app.graph.check_pipeline import verify_citation
+    from app.services.check import verify_citation
 
     tender_text = "★投标人须具备一级资质"
     corpus = ["建筑业企业一级资质证书 一级"]

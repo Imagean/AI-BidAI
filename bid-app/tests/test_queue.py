@@ -15,7 +15,7 @@ def test_progress_persisted_in_db(client, auth_headers):
     idle = client.get(f"/api/projects/{pid}/check/progress", headers=auth_headers).json()["data"]
     assert idle["status"] == "idle"
 
-    from app.graph import progress
+    from app.services import check_progress as progress
 
     progress.start(pid, 3)
     progress.item_done(pid, "pass")
@@ -73,6 +73,21 @@ def test_worker_claims_and_executes(client, auth_headers, monkeypatch):
     assert detail["result"] == {"echo": 42}
     assert detail["attempts"] == 1
     assert detail["worker_id"] == "test-worker-1"
+
+
+def test_worker_rejects_job_without_owner(client, auth_headers):
+    """无归属（owner_user_id 为空）的任务不信任 payload.user_id，worker 拒绝执行。"""
+    from app.tasks import queue
+    from app.worker import process_one
+
+    # 默认 max_attempts=3 也应直接失败（不进入重试退避）
+    job = queue.enqueue("check_run", {"project_id": 0, "user_id": 1})
+    assert process_one("test-worker-unowned") == job["id"]
+    detail = queue.get_job(job["id"])
+    assert detail["status"] == "failed"
+    assert detail["attempts"] == 1
+    assert detail["max_attempts"] == 3
+    assert "owner_user_id" in detail["error"]
 
 
 def test_task_concurrent_claim_only_once(client, auth_headers):

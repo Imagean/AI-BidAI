@@ -20,7 +20,8 @@ def _admin_user():
 
 
 def test_react_loop_calls_tool_and_answers(client, monkeypatch):
-    import app.api.bidding as bidding
+    from app.core import llm as llm_core
+    from app.services.agent_chat import agent_react_reply
 
     replies = iter(
         [
@@ -34,13 +35,13 @@ def test_react_loop_calls_tool_and_answers(client, monkeypatch):
             ),
         ]
     )
-    monkeypatch.setattr(bidding, "_llm_chat", lambda *args, **kwargs: next(replies))
+    monkeypatch.setattr(llm_core, "llm_chat", lambda *args, **kwargs: next(replies))
 
     user = _admin_user()
     from app.db.session import SessionLocal
 
     with SessionLocal() as db:
-        reply, traces, steps = bidding._agent_react_reply("最近有什么项目？", user, db)
+        reply, traces, steps = agent_react_reply("最近有什么项目？", user, db)
 
     assert "项目" in reply
     assert len(traces) == 1
@@ -49,15 +50,16 @@ def test_react_loop_calls_tool_and_answers(client, monkeypatch):
 
 
 def test_react_invalid_output_returns_none(client, monkeypatch):
-    import app.api.bidding as bidding
+    from app.core import llm as llm_core
+    from app.services.agent_chat import agent_react_reply
 
-    monkeypatch.setattr(bidding, "_llm_chat", lambda *args, **kwargs: "抱歉，我无法回答")
+    monkeypatch.setattr(llm_core, "llm_chat", lambda *args, **kwargs: "抱歉，我无法回答")
 
     user = _admin_user()
     from app.db.session import SessionLocal
 
     with SessionLocal() as db:
-        assert bidding._agent_react_reply("随便问问", user, db) is None
+        assert agent_react_reply("随便问问", user, db) is None
 
 
 def test_agent_endpoint_falls_back_without_llm(client, auth_headers):

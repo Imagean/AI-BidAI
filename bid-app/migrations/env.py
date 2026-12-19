@@ -1,8 +1,13 @@
 """Alembic 迁移环境：复用应用 Settings 与全部 ORM 模型。"""
+import sys
 from logging.config import fileConfig
+from pathlib import Path
 
 from alembic import context
 from sqlalchemy import engine_from_config, pool
+
+# 使迁移可导入 bid-app 根目录的 bid_shared 共享包（不依赖 app.* 运行时）
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.core.config import get_settings
 from app.db.session import Base

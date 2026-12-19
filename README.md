@@ -33,7 +33,7 @@
 | F9 应答草稿 | 点对点应答、模板库、微调文风对比 | `drafts` |
 | F10 历史标书资产 | 资产入库、向量检索、中标率看板 | `assets` / Chroma |
 | F11 标书组装 | Word 自动目录与章节编号、分页预览、版本对比、签发固化 | python-docx |
-| F12 法规知识库 | 法规导入、RAG 检索、合规问答与法条引用 | `laws` |
+| F12 法规知识库 | 法规导入（仅管理员）、RAG 检索、合规问答与法条引用 | `laws` |
 | F13 竞对分析 | 中标记录、报价区间、竞争态势摘要 | `competitors` |
 | F14 Agent 助手 | 有界 ReAct（工具选择→调用→观察，≤3 轮）+ 意图路由兜底、链路可视化 | MCP + 工具注册表 |
 | F15 项目看板 | 项目阶段看板、任务自动生成与自动完成（人工调整优先）、通知中心 | `projects` / `tasks` |
@@ -173,15 +173,15 @@ python scripts/collect_award_records.py --pages 2 --limit 20
 - **进度持久化**：`check_progress` 表按项目唯一，支持多 worker 并行累加不丢更新。
 - **管理页面**：系统管理 → 任务队列（`/admin/jobs`），支持统计、筛选、取消、重试、详情。
 
-常用接口：
+常用接口（队列管理接口仅管理员；任务详情管理员或该任务归属人可查）：
 
 ```text
-POST /api/jobs                     入队
-GET  /api/jobs?status=&task_type=  列表
-GET  /api/jobs/stats               队列统计
-GET  /api/jobs/{id}                详情
-POST /api/jobs/{id}/cancel         取消
-POST /api/jobs/{id}/retry          重试
+POST /api/jobs                     入队（管理员）
+GET  /api/jobs?status=&task_type=  列表（管理员）
+GET  /api/jobs/stats               队列统计（管理员）
+GET  /api/jobs/{id}                详情（管理员或任务归属人）
+POST /api/jobs/{id}/cancel         取消（管理员）
+POST /api/jobs/{id}/retry          重试（管理员）
 POST /api/files/{id}/parse-async           异步解析
 POST /api/files/{id}/extract-async         异步抽取
 POST /api/projects/{id}/check/run-async    异步自查
@@ -193,10 +193,10 @@ POST /api/projects/{id}/drafts/generate-async  异步草稿
 ## 6. 测试
 
 ```powershell
-cd bid-app;        python -m pytest -q      # 121 项
+cd bid-app;        python -m pytest -q      # 197 项（含 1 项可选 MySQL 集成测试，未设 TEST_MYSQL_URL 时跳过）
 cd data-platform;  python -m pytest -q      # 17 项
 cd eval-platform;  python -m pytest -q      # 18 项
-cd model-gateway;  python -m pytest -q      # 15 项
+cd model-gateway;  python -m pytest -q      # 16 项
 cd web;            npm run build
 ```
 
@@ -232,7 +232,7 @@ docker compose up -d --scale bid-worker=3    # 按需扩容 worker
 
 ## 8. 数据库迁移
 
-首版迁移为 `migrations/versions/463ff182aeb6_initial_schema.py`（39 张业务表），后续迁移按序叠加（如 `8f2c1a7d9b44` 增加自查报告与引用校验字段）；服务启动时自动 `upgrade head`；已有旧库会自动 `stamp head` 建立基线。
+首版迁移为 `migrations/versions/463ff182aeb6_initial_schema.py`（初版 39 张表，`check_report` 由 `8f2c1a7d9b44` 新增，后续迁移叠加至 40 张业务表，迁移链至 `n0a1b2c3d4e5`）；服务启动时自动 `upgrade head`；已有业务表但无 `alembic_version` 的旧库会先经 `ensure_legacy_schema` 幂等补齐缺表/缺列/唯一约束并回填任务归属，再 `stamp head` 建立基线。迁移公共去重/解析/回填辅助位于 `bid-app/bid_shared/`（无 `app.*` 依赖的共享包，Alembic 脚本、`schema_sync` 与应用归属解析共用同一实现）。
 
 ```powershell
 cd bid-app
@@ -247,7 +247,7 @@ alembic downgrade -1
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `DATABASE_URL` | `sqlite:///./bid.db` | 本地 SQLite；容器内为 MySQL |
+| `DATABASE_URL` | `sqlite:///./bid.db` | 本地 SQLite（相对路径按 `bid-app` 根解析）；容器内为 MySQL |
 | `JWT_SECRET` | `dev-secret-change-me` | 生产必须覆盖，长度 ≥ 32 |
 | `SEED_ADMIN_USER` / `SEED_ADMIN_PASSWORD` | `admin` / `admin123` | 仅首次启动创建 |
 | `CORS_ORIGINS` | `http://localhost:5173,http://127.0.0.1:5173` | 逗号分隔，生产禁止 `*` |
@@ -255,7 +255,9 @@ alembic downgrade -1
 | `LLM_GATEWAY_URL` | `http://127.0.0.1:8004/llm/chat` | 模型网关地址 |
 | `GATEWAY_API_KEY` | 空 | model-gateway 服务级鉴权；非空时业务接口需 `X-API-Key`（bid-app 自动携带） |
 | `EVAL_API_KEY` | 空 | eval-platform 服务级鉴权；非空时业务接口需 `X-API-Key` |
-| `CHROMA_URL` / `CHROMA_PATH` | 空 / `./chroma_data` | 向量库 HTTP 或本地目录 |
+| `CHROMA_URL` / `CHROMA_PATH` | 空 / `./chroma_data` | 向量库 HTTP 或本地目录；相对路径按 `bid-app` 根解析，`:ephemeral:` 为内存模式 |
+| `STORAGE_DIR` | `./storage` | 上传文件存储目录；相对路径按 `bid-app` 根解析，与进程 CWD 解耦 |
+| `MCP_OWNER_ID` | 空 | MCP stdio 工具服务端归属；配置后优先于客户端 `owner_id` 参数，缺失且未传 `owner_id` 时拒绝调用 |
 | `EMBEDDING_GATEWAY_URL` | `http://127.0.0.1:8004/embeddings` | 统一 Embedding 入口（网关本地 bge 模型）；失败时回退本地 |
 | `EMBEDDING_MODEL` | `BAAI/bge-small-zh-v1.5` | 本地兜底模型；为空时使用 HashEmbedding |
 | `RERANK_MODEL` | 空 | 可选 CrossEncoder 重排（如 `BAAI/bge-reranker-base`） |

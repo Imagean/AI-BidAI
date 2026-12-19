@@ -79,9 +79,17 @@ def test_conflict_rule_unit():
         type("R", (), dict(id=2, item_no="R002", content="工期不超过45天", source_page=2))(),
         type("R", (), dict(id=3, item_no="R003", content="投标保证金不超过80万元", source_page=3))(),
         type("R", (), dict(id=4, item_no="R004", content="投标保证金不超过80万元", source_page=4))(),
+        # 仅一个捕获组的主题（预付款比例/业绩数量）曾触发 m.group(2) IndexError
+        type("R", (), dict(id=5, item_no="R005", content="预付款比例30%", source_page=5))(),
+        type("R", (), dict(id=6, item_no="R006", content="预付款比例20%", source_page=6))(),
+        type("R", (), dict(id=7, item_no="R007", content="业绩不少于3个", source_page=7))(),
+        type("R", (), dict(id=8, item_no="R008", content="业绩不少于5个", source_page=8))(),
     ]
     conflicts = detect_conflicts_rule(reqs)
-    assert len(conflicts) == 1 and conflicts[0]["topic"] == "工期"
+    topics = {c["topic"] for c in conflicts}
+    assert "工期" in topics and "预付款比例" in topics and "业绩数量" in topics
+    gw = next(c for c in conflicts if c["topic"] == "工期")
+    assert {v["value"] for v in gw["values"]} == {"30天", "45天"}
 
 
 # ---------- P2-2 n8n 集成 ----------

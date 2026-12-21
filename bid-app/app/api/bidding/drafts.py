@@ -3,6 +3,8 @@
 import io
 import json
 import re
+import zipfile
+from pathlib import Path
 from urllib.parse import quote
 
 from fastapi import Depends, HTTPException
@@ -23,6 +25,7 @@ from app.models.bidding import (
     CompanyCert,
     CompanyProfile,
     CompanyStaffCert,
+    MaterialChapterBinding,
     RequirementItem,
     TenderChunk,
 )
@@ -238,34 +241,157 @@ def _project_industry_text(project: "TenderProject") -> str:
     )
 
 
+# ===== 内容层净化：跨项目串料 / 自曝口吻（可交付标书） =====
+# 跨项目业绩签名：这些词出现在应答正文、却不在本项目上下文里时，判定为 RAG 串项目幻觉，
+# 必须剥离。选择"具体项目/行业专名"而非泛词，避免误伤合法响应。
+_CROSS_PROJECT_SIGNALS = (
+    "银行数据中心", "机房扩容", "容灾方案", "等保四级", "金融行业", "等保三级",
+    "智慧校园", "一卡通", "数据中台", "数据治理", "数据标准", "数据质量",
+    "数据安全一体化", "政务数据治理", "教务系统", "图书馆系统",
+    "某区实验学校", "某酒店翻新", "装修工程", "翻新改造", "建筑装修装饰",
+    "系统集成", "F10-", "数据中心应答", "智慧校园一卡通应答",
+)
+# 自曝口吻：编制过程的内部核查状态，不该出现在递交招标人的标书正文。
+# 覆盖"直接陈述缺口"与"软化变体"（需说明的是/未附/拟补充/予以补足等），
+# 这类句子本质是"我方现在没有材料，以后补"，递交招标人等于自曝其短。
+_SELF_DISCLOSURE_RE = re.compile(
+    r"经核查|经核对|尚未提供|尚未能定位|未能定位|未定位到|现有证据|现有材料|"
+    r"暂无法|无法直接引用|无法佐证|部分符合|尚未达到|存在缺口|故本项判定|"
+    r"未能提供|无法提供|缺乏|不具备相应|尚未取得|"
+    # 软化变体：编制过程口吻 + 当前材料缺失 + 事后补交承诺
+    r"需说明的是|需要说明的是|未附|未随附|未一并提供|"
+    r"当前.{0,8}(?:未|没有|缺)|本项.{0,8}未(?:提供|附|定位)|"
+    r"拟在.{0,12}(?:补充|提交)|拟通过.{0,16}补充|予以补足|"
+    r"将(?:在|于).{0,12}补充|待补充|另行补充"
+)
+# 指代孤儿：跨项目串料证据被剥离后，"上述项目/同类工程"等指代失去先行词，
+# 若不清理会留下"上述项目均已完成…"这类无根句，评委读到一头雾水。
+_ORPHAN_REFERENCE_RE = re.compile(
+    r"上述(?:项目|案例|业绩|工程|系统|方案)|前述(?:项目|案例|业绩|工程)|"
+    r"同类工程(?:实施|项目|经验)|同类(?:工程|项目)实施方面"
+)
+# 演示/测试企业数据：企业档案里填的演示身份，绝不能出现在可交付标书。
+# 仅用于扫描"投标人身份段"（含统一社会信用代码的段落），避免误伤技术方案里的"演示功能"。
+_DEMO_IDENTITY_RE = re.compile(r"演示|DEMO|demo|示例|测试(?:公司|企业|单位)|test\s*corp|TBD", re.I)
+# 分句切分：保留句末标点，便于精确剥离污染分句。
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？；])")
+_CROSS_SIGNAL_WITH_CONTEXT_RE = re.compile(
+    "|".join(re.escape(s) for s in _CROSS_PROJECT_SIGNALS)
+)
+# 净化后的兜底提示：明确要求人工核实，不掩盖"材料可能缺失"的风险。
+_VERIFY_TODO = "【待填:本项证明材料请人工核实后补充真实情况】"
+
+
+def _project_context_text(project: "TenderProject") -> str:
+    """项目上下文：用于判断某业绩签名是否属于本项目，避免误删合法内容。"""
+    return " ".join(
+        str(getattr(project, attr, "") or "")
+        for attr in ("name", "industry", "region", "remark", "tenderer", "tender_no")
+    )
+
+
+def _sanitize_response_paragraph(project: "TenderProject", paragraph: str) -> str:
+    """净化单条应答正文：剥离跨项目串料分句，自曝口吻改写为人工核实待填框。
+
+    - 保留 Rxxx 编号前缀与所有"理解要求/正向承诺"分句；
+    - 跨项目业绩签名仅在"本项目上下文查无此词"时剥离，合法行业词不误伤；
+    - 自曝句（内部核查状态）不直接删除，转成待填框提示人工核实，不掩盖材料缺失风险；
+    - 全段被剥离时保留一条通用正向承诺，避免制造空章。
+    """
+    match = re.match(r"^(R\d+\s*)", paragraph)
+    prefix = match.group(1) if match else ""
+    body = paragraph[len(prefix):] if prefix else paragraph
+    context = _project_context_text(project)
+
+    kept: list[str] = []
+    self_disclosed = False
+    for sentence in _SENTENCE_SPLIT_RE.split(body):
+        if not sentence.strip():
+            continue
+        # 跨项目串料：命中异项目签名且本项目上下文无此词 → 剥离该分句
+        signals = _CROSS_SIGNAL_WITH_CONTEXT_RE.findall(sentence)
+        if signals and not any(sig in context for sig in signals):
+            continue
+        # 指代孤儿：证据分句被剥离后，"上述项目/同类工程"等指代失去先行词 → 剥离。
+        # 仅当本项目上下文不含"工程/项目案例"这类词时才判定，避免误伤真正的工程类项目。
+        orphans = _ORPHAN_REFERENCE_RE.findall(sentence)
+        if orphans and "工程" not in context and "项目案例" not in context:
+            continue
+        # 自曝口吻：内部核查状态改写为人工核实待填框（同段只提示一次）
+        if _SELF_DISCLOSURE_RE.search(sentence):
+            if not self_disclosed:
+                kept.append(_VERIFY_TODO)
+                self_disclosed = True
+            continue
+        kept.append(sentence)
+
+    cleaned = "".join(kept).strip()
+    if not cleaned or cleaned == _VERIFY_TODO:
+        cleaned = "我方完全响应本项要求，按招标文件规定执行。"
+    return prefix + cleaned
+
+
+def _sec_label(sec: dict) -> str:
+    """章节展示标签：用 no + title 生成"第1章 投标函"，避免"第投标函章"重复措辞。"""
+    title = (sec.get("title") or "").strip()
+    no = sec.get("no")
+    if no and title:
+        return f"第{no}章 {title}"
+    return title or "本章"
+
+
 def _readiness(project: "TenderProject", sections: list[dict]) -> dict:
     """交付闸门：扫描组装后的章节，区分"阻断项(AI 污染)"与"人工待办(需企业填写)"。
 
-    - blocking：空章、含糊占位符、AI 声明泄露、重复段落 —— AI 能控制却没做好，硬拦截。
-    - manual_todo：结构化待填框 —— 报价/工期/授权代表等决策要素，人工填写，不拦截。
+    - blocking：空章、含糊占位符、AI 声明泄露、重复段落、跨项目串料、自曝口吻 —— AI 能控制却没做好，硬拦截。
+    - manual_todo：结构化待填框 + 演示数据提示 —— 报价/工期/授权代表等决策要素、企业档案演示身份，人工核实替换，不拦截。
+
+    内容层检测是兜底：正常路径已在 _sanitize_response_paragraph 净化；此处拦截净化规则遗漏
+    或历史已签发版本（sections_json 固化的是旧文本）里残留的跨项目串料/自曝口吻。
     """
     blocking: list[dict] = []
     manual: list[dict] = []
+    context = _project_context_text(project)
     for sec in sections:
         title = sec.get("title", "")
         paras = [str(p) for p in (sec.get("paragraphs") or [])]
         # 空章 = 段落列表为空或全空白；结构化待填框属合法占位（人工待办），不算空章。
         meaningful = [p for p in paras if p.strip()]
+        label = _sec_label(sec)
         if not meaningful:
-            blocking.append({"code": "EMPTY_SECTION", "section": title, "message": f"第{title}章无任何内容"})
+            blocking.append({"code": "EMPTY_SECTION", "section": title, "message": f"{label}无任何内容"})
         seen: set[str] = set()
         for p in paras:
             key = re.sub(r"\s+", "", p)
             if key and key in seen:
-                blocking.append({"code": "DUPLICATE", "section": title, "message": f"第{title}章存在重复段落"})
+                blocking.append({"code": "DUPLICATE", "section": title, "message": f"{label}存在重复段落"})
                 break
             seen.add(key)
             if VAGUE_PLACEHOLDER_RE.search(p):
-                blocking.append({"code": "VAGUE_PLACEHOLDER", "section": title, "message": f"第{title}章含含糊占位符：{p[:40]}"})
+                blocking.append({"code": "VAGUE_PLACEHOLDER", "section": title, "message": f"{label}含含糊占位符：{p[:40]}"})
             if AI_DISCLOSURE_RE.search(p):
-                blocking.append({"code": "AI_DISCLOSURE", "section": title, "message": f"第{title}章含 AI 声明/免责声明"})
+                blocking.append({"code": "AI_DISCLOSURE", "section": title, "message": f"{label}含 AI 声明/免责声明"})
+            # 内容兜底只扫「RAG 应答正文」（带 Rxxx 编号前缀）。
+            # 附件材料/证书清单/投标函等段落来自企业真实信息或用户人工确认，
+            # 其中的行业词（如 ISO 证书认证范围含"系统集成"）是合法内容，不得当串料误伤。
+            if re.match(r"^R\d{3,}\s", p):
+                # 跨项目串料（本项目上下文查无此签名）
+                cross = [s for s in _CROSS_SIGNAL_WITH_CONTEXT_RE.findall(p) if s not in context]
+                if cross:
+                    blocking.append({"code": "CROSS_PROJECT", "section": title, "message": f"{label}含跨项目串料：{cross[0]}"})
+                # 自曝口吻（编制过程内部核查状态，不该递交招标人）
+                if _SELF_DISCLOSURE_RE.search(p) and _VERIFY_TODO not in p:
+                    blocking.append({"code": "SELF_DISCLOSURE", "section": title, "message": f"{label}含自曝口吻：{p[:40]}"})
+                # 指代孤儿（串料证据被删后遗留的"上述项目/同类工程"无根句）
+                if _ORPHAN_REFERENCE_RE.search(p) and "工程" not in context and "项目案例" not in context:
+                    blocking.append({"code": "ORPHAN_REFERENCE", "section": title, "message": f"{label}含指代孤儿句：{p[:40]}"})
+            # 演示数据：投标人身份段含演示标记 → 软提示（人工待办），不拦截签发，
+            # 但明确警示正式递交前必须替换为真实企业信息。
+            if "统一社会信用代码" in p and _DEMO_IDENTITY_RE.search(p):
+                manual.append({"code": "DEMO_IDENTITY", "section": title, "field": "投标人真实身份",
+                               "message": f"⚠ {label}投标人身份为演示/测试数据，正式递交前必须替换为真实企业名称与信用代码：{p[:40]}"})
         for field in TODO_FIELD_RE.findall("\n".join(paras)):
-            manual.append({"code": "TODO", "section": title, "field": field, "message": f"第{title}章待填写：{field}"})
+            manual.append({"code": "TODO", "section": title, "field": field, "message": f"{label}待填写：{field}"})
     # 同章多段命中只报一次，避免刷屏
     blocking = list({(b["code"], b["section"], b["message"]): b for b in blocking}.values())
     manual = list({(m["section"], m["field"]): m for m in manual}.values())
@@ -278,10 +404,30 @@ def _readiness(project: "TenderProject", sections: list[dict]) -> dict:
     }
 
 
+# 章节标题噪声：目录页里混入的纯页码行、表格列头、孤立符号，不能当章节标题。
+_NOISE_TITLE_FULL_RE = re.compile(
+    r"^-?\s*[-—–]*\s*第?\s*\d+\s*页?\s*[-—–]*\s*$"  # -第76页- / 第76页 / --1--
+    r"|^\d+[\.、]?\s*$"                                  # 纯序号
+    r"|^[\-—–_.、·\s]+$"                                  # 纯符号
+)
+_NOISE_TITLE_WORDS = {
+    "序号", "名称", "项目", "内容", "备注", "页码", "格式", "投标文件格式",
+    "目录", "投标文件目录", "附件", "附表", "续", "续表", "表格", "共", "第", "页",
+}
+# 未闭合括号：目录换行把"（如适用""（货物"截断，按开括号补回右括号。
+_UNCLOSED_PAREN_RE = re.compile(r"[（(][^）)]*$")
+
+
 def _clean_format_title(title: str) -> str:
     text = re.sub(r"^[《【（(\s]+|[》】）)\s]+$", "", (title or "").strip())
-    text = re.sub(r"[（(]如适用[）)]", "", text)
-    return text.strip(" ：:、.。")[:60]
+    text = re.sub(r"[（(]如适用[）)]?", "", text)
+    # 剔除纯页码/纯序号/纯符号/表格列头噪声
+    if _NOISE_TITLE_FULL_RE.match(text) or text in _NOISE_TITLE_WORDS:
+        return ""
+    # 未闭合括号补全，避免"中小企业声明函（货物"这种断句进目录
+    text = _UNCLOSED_PAREN_RE.sub(lambda m: m.group(0) + "）", text)
+    text = re.sub(r"\s+", " ", text).strip(" ：:、.。")
+    return text[:60]
 
 
 def _extract_format_chapters(db: Session, project_id: int) -> list[str]:
@@ -411,6 +557,50 @@ def _certificate_lines(
     return lines
 
 
+_MATERIAL_ATTACH_MARK = "【附件材料】"
+
+
+def _confirmed_materials(db: Session, project: TenderProject) -> list[MaterialChapterBinding]:
+    """读取本项目归属人已确认的材料绑定；无主项目仅取 NULL 共享（管理员）。"""
+    owner = parse_owner_id(getattr(project, "owner_id", None))
+    query = db.query(MaterialChapterBinding).filter(
+        MaterialChapterBinding.project_id == project.id,
+        MaterialChapterBinding.status == "confirmed",
+    )
+    # 归属与 _assemble_sections 的证书读取保持同一口径，绝不跨租户
+    query = query.filter(MaterialChapterBinding.owner_id == owner)
+    return query.order_by(MaterialChapterBinding.id).all()
+
+
+def _material_attachment_paragraphs(bindings: list[MaterialChapterBinding]) -> dict[int, list[str]]:
+    """按章节号归类已确认材料的附件段落（材料名 + 清洗后的摘要 + 原件随附说明）。
+
+    标段是递交招标人的正式文件：①绝不写本地绝对路径；②材料名去掉扩展名；
+    ③摘要走统一清洗（去畸形空格/重复标题/半截残句），兼容历史已入库的脏摘要；
+    ④不再用方括号技术标记，改用书面语。原件实体由 export-bundle 按章节打包。
+    """
+    from app.services.material_matcher import clean_material_text
+
+    by_chapter: dict[int, list[str]] = {}
+    for b in bindings:
+        if b.chapter_no is None:
+            continue
+        # 材料名去掉扩展名，避免".docx"这类技术后缀进正文
+        display_name = re.sub(r"\.(docx?|pdf|txt|jpe?g|png)$", "", b.file_name or "", flags=re.I).strip() or "证明材料"
+        # 展示层再清洗一遍：历史绑定里已存的脏摘要也能收干净
+        summary = clean_material_text(b.summary or "", display_name).rstrip("。，、；：")
+        # 历史摘要本身可能已被截断成残句（如"营业收入 32"）：去掉悬空的截断尾巴，
+        # 用规范收尾提示替代，避免评委读到半截数字/词。
+        if summary.endswith("…") or re.search(r"[，、：]\s*$", summary):
+            summary = summary.rstrip("… ，、：") + "（详见原件）"
+        para = (
+            f"{_MATERIAL_ATTACH_MARK}{display_name}：{summary}。"
+            f"原件随本投标文件附件提供，请人工核对。"
+        )
+        by_chapter.setdefault(b.chapter_no, []).append(para)
+    return by_chapter
+
+
 def _assemble_sections(project: TenderProject, drafts: list[BidDraft], db: Session) -> list[dict]:
     """按招标文件「投标文件格式」章节组装；未解析到格式章节时回退常用五章格式。
 
@@ -428,6 +618,7 @@ def _assemble_sections(project: TenderProject, drafts: list[BidDraft], db: Sessi
     reqs = _requirement_map(db, drafts)
     profile = _bidder_profile(db)
     cert_lines = _certificate_lines(project, certs, staff_certs)
+    material_lines = _material_attachment_paragraphs(_confirmed_materials(db, project))
 
     format_titles = _extract_format_chapters(db, project.id)
     if format_titles:
@@ -435,7 +626,8 @@ def _assemble_sections(project: TenderProject, drafts: list[BidDraft], db: Sessi
         for d in drafts:
             req = reqs.get(d.requirement_id) if d.requirement_id else None
             prefix = f"{req.item_no} " if req else ""
-            paragraph = f"{prefix}{d.content}"
+            # 内容层净化：剥离跨项目串料、自曝口吻，避免污染流进签发快照
+            paragraph = _sanitize_response_paragraph(project, f"{prefix}{d.content}")
             category = req.category if req else "tech"
             hints = _CATEGORY_CHAPTER_HINTS.get(category, _CATEGORY_CHAPTER_HINTS["tech"])
             target = None
@@ -470,6 +662,11 @@ def _assemble_sections(project: TenderProject, drafts: list[BidDraft], db: Sessi
             )
             if cert_sec is not None:
                 cert_sec["paragraphs"] = cert_lines + cert_sec["paragraphs"]
+        # 已确认材料按章节号填入对应章节（未确认的 pending 建议不会进这里）
+        for sec in sections:
+            attach = material_lines.get(sec["no"]) or []
+            if attach:
+                sec["paragraphs"] = list(attach) + sec["paragraphs"]
         # 段落级去重 + 空章节留待填框（不再写"按格式编制"空话）
         for sec in sections:
             sec["paragraphs"] = _dedupe_paragraphs(sec["paragraphs"])
@@ -481,7 +678,7 @@ def _assemble_sections(project: TenderProject, drafts: list[BidDraft], db: Sessi
     for d in drafts:
         req = reqs.get(d.requirement_id) if d.requirement_id else None
         prefix = f"{req.item_no} " if req else ""
-        paragraph = f"{prefix}{d.content}"
+        paragraph = _sanitize_response_paragraph(project, f"{prefix}{d.content}")
         if req and req.category in ("performance", "finance", "formal", "qualification"):
             business.append(paragraph)
         else:
@@ -513,6 +710,13 @@ def _assemble_sections(project: TenderProject, drafts: list[BidDraft], db: Sessi
             "paragraphs": _quote_paragraphs(project, profile),
         },
     ]
+    # 回退五章：已确认材料按章节号填入；超出 1-5 的归入第 2 章资格证明文件
+    for sec in sections:
+        attach = material_lines.get(sec["no"]) or []
+        if sec["no"] == 2:
+            attach = attach + [p for no, lines in material_lines.items() if no not in {1, 2, 3, 4, 5} for p in lines]
+        if attach:
+            sec["paragraphs"] = list(attach) + sec["paragraphs"]
     for sec in sections:
         sec["paragraphs"] = _dedupe_paragraphs(sec["paragraphs"])
     return sections
@@ -559,28 +763,38 @@ def _paginate_sections(
     return pages
 
 
-def _docx_response(
-    project: TenderProject, sections: list[dict], suffix: str = "", include_disclaimer: bool = False
-):
-    """导出正式标书 Word。
-
-    默认不写入任何 AI 声明/免责声明——那是产品内部合规元信息，不属于递交给招标人的标书正文；
-    预览与签发响应仍通过 API 的 disclaimer 字段对外提示，满足 PRD §11 追溯要求。
-    """
+def _build_docx_bytes(project: TenderProject, sections: list[dict], include_disclaimer: bool = False) -> bytes:
+    """生成标书 docx 字节（供单文件导出与含附件包导出共用）。"""
     from docx import Document
     from docx.enum.text import WD_BREAK
     from docx.oxml.ns import qn
-    from docx.shared import Pt
+    from docx.shared import Pt, RGBColor
 
     document = Document()
-    # 中文正文基础排版：宋体小四、首行缩进两字符
-    normal = document.styles["Normal"]
-    normal.font.name = "SimSun"
-    normal.font.size = Pt(12)
-    normal.element.rPr.rFonts.set(qn("w:eastAsia"), "SimSun")
+
+    def _cjk_style(style, *, name="SimSun", size_pt=None, bold=None, color=None):
+        """钉死样式的中文字体（eastAsia）——Word 内置标题样式只设西文字体，
+        中文会回退到主题 Light 字体，导致同一文档里标题有的粗有的细。"""
+        style.font.name = name
+        if size_pt is not None:
+            style.font.size = Pt(size_pt)
+        if bold is not None:
+            style.font.bold = bold
+        if color is not None:
+            style.font.color.rgb = color
+        rpr = style.element.get_or_add_rPr()
+        rfonts = rpr.get_or_add_rFonts()
+        rfonts.set(qn("w:eastAsia"), name)
+
+    # 正文：宋体小四、首行缩进两字符
+    _cjk_style(document.styles["Normal"], size_pt=12, bold=False, color=RGBColor(0, 0, 0))
+    # 标题统一：宋体加粗黑色，封面标题 / 目录 / 章标题字重一致
+    _cjk_style(document.styles["Title"], size_pt=22, bold=True, color=RGBColor(0, 0, 0))
+    _cjk_style(document.styles["Heading 1"], size_pt=15, bold=True, color=RGBColor(0, 0, 0))
 
     document.add_heading(f"{project.name} 投标文件", level=0)
-    document.add_paragraph(f"招标编号：{project.tender_no or _todo('招标编号')}    招标人：{project.tenderer or _todo('招标人名称')}")
+    info = document.add_paragraph()
+    info.add_run(f"招标编号：{project.tender_no or _todo('招标编号')}    招标人：{project.tenderer or _todo('招标人名称')}").bold = True
 
     # 自动目录：先写目录页，正文使用“第X章”标题，便于 Word 导航与打印
     document.add_heading("目录", level=1)
@@ -600,9 +814,21 @@ def _docx_response(
         note.runs[0].font.size = Pt(9)
     buf = io.BytesIO()
     document.save(buf)
+    return buf.getvalue()
+
+
+def _docx_response(
+    project: TenderProject, sections: list[dict], suffix: str = "", include_disclaimer: bool = False
+):
+    """导出正式标书 Word（单文件，不含附件包）。
+
+    默认不写入任何 AI 声明/免责声明——那是产品内部合规元信息，不属于递交给招标人的标书正文；
+    预览与签发响应仍通过 API 的 disclaimer 字段对外提示，满足 PRD §11 追溯要求。
+    """
+    content = _build_docx_bytes(project, sections, include_disclaimer)
     filename = quote(f"{project.name}-投标文件{suffix}.docx")
     return StreamingResponse(
-        io.BytesIO(buf.getvalue()),
+        io.BytesIO(content),
         media_type=DOCX_MEDIA_TYPE,
         headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
     )
@@ -830,3 +1056,59 @@ def export_bid_doc(
             detail={"message": "该版本存在阻断项，请修复后重新签发再导出", "blocking": readiness["blocking"]},
         )
     return _docx_response(project, sections, f"-签发v{row.version}")
+
+
+@router.get("/projects/{pid}/bid-doc/export-bundle")
+def export_bid_doc_bundle(
+    pid: int,
+    signed_version: int | None = None,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """导出「标书 + 已确认材料原件」打包：docx + 附件/<章节>/<原件> + 附件清单.md。
+
+    与单文件 export 走同一份签发快照与交付闸门；未确认材料不在包内。
+    """
+    project = get_project(db, pid, user)
+    if signed_version is None:
+        raise HTTPException(status_code=400, detail="请先签发版本后再导出附件包")
+    row = _get_signed_doc(db, pid, signed_version)
+    sections = json.loads(row.sections_json or "[]")
+    readiness = _readiness(project, sections)
+    if not readiness["ready"]:
+        raise HTTPException(
+            status_code=422,
+            detail={"message": "该版本存在阻断项，请修复后重新签发再导出", "blocking": readiness["blocking"]},
+        )
+
+    docx_bytes = _build_docx_bytes(project, sections)
+    bindings = _confirmed_materials(db, project)
+    safe_name = re.sub(r"[^\w\u4e00-\u9fa5-]", "_", project.name)[:60] or "投标文件"
+    zbuf = io.BytesIO()
+    manifest_lines = [
+        f"# {project.name} 投标文件附件清单",
+        "",
+        f"签发版本：v{row.version}",
+        f"已确认材料：{len(bindings)} 份",
+        "",
+        "| 序号 | 材料文件 | 归属章节 | 摘要 |",
+        "| --- | --- | --- | --- |",
+    ]
+    with zipfile.ZipFile(zbuf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(f"{safe_name}-投标文件.docx", docx_bytes)
+        for idx, b in enumerate(bindings, 1):
+            chapter_label = f"第{b.chapter_no}章 {b.chapter_title}" if b.chapter_no else "未指定章节"
+            manifest_lines.append(
+                f"| {idx} | {b.file_name} | {chapter_label} | {(b.summary or '').replace('|', '/')[:80]} |"
+            )
+            src = Path(b.file_path)
+            if src.exists() and src.is_file():
+                zf.write(src, arcname=f"附件/{chapter_label}/{b.file_name}")
+        zf.writestr("附件清单.md", "\n".join(manifest_lines))
+
+    filename = quote(f"{project.name}-投标文件含附件包-v{row.version}.zip")
+    return StreamingResponse(
+        io.BytesIO(zbuf.getvalue()),
+        media_type="application/zip",
+        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{filename}"},
+    )

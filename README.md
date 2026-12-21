@@ -128,15 +128,25 @@ cd web;            npm run dev                   # http://localhost:5173
 - 健康检查：`GET http://127.0.0.1:8001/health`。
 - 接口文档：`http://127.0.0.1:8001/docs`。
 
-### 4.3 一键启动（Python）
+### 4.3 一键启动
+
+**Windows 最简单：双击项目根目录的 `一键启动.bat`**，菜单选 1 启动 / 2 状态 / 3 停止 / 4 重启。
+也可带参数直接执行：`一键启动.bat status`、`一键启动.bat stop`、`一键启动.bat restart`。
+
+命令行方式（Python 脚本，功能等价）：
 
 ```powershell
 python scripts/start_all.py              # 后台启动全部服务
 python scripts/start_all.py --no-worker  # 不启动异步 worker
+python scripts/start_all.py --with-llm   # 连本地微调模型一起起（吃约 5GB 显存，默认不开）
+python scripts/start_all.py --status     # 查看各服务状态
 python scripts/start_all.py --stop       # 停止全部服务
+python scripts/start_all.py --restart    # 先停后起
 ```
 
-- 自动跳过已占用端口，日志写入 `logs/`，PID 记录在 `.run/pids.json`
+- 默认启动 6 个服务：bid-app(8001)、data-platform(8002)、eval-platform(8003)、model-gateway(8004)、worker、web(5173)
+- 自动跳过已占用端口，日志写入 `logs/`，PID 记录在 `.run/pids.json`；`--stop` 会同时清理 PID 记录失配的残留进程
+- Python 解释器优先用 `C:\ProgramData\anaconda3\python.exe`（项目依赖装于此），可用 `PYTHON` 环境变量覆盖；npm 自动解析 `npm.cmd`
 - 启动后访问 `http://localhost:5173`
 
 ### 4.4 可选外部依赖

@@ -185,6 +185,82 @@ def test_export_excludes_ai_disclosure_but_api_keeps_it(client):
     assert "免责声明" not in body and "AI 辅助生成" not in body
 
 
+def test_format_chapter_titles_cleaned(client):
+    """格式章节标题：剔除序号/页码噪声、补全未闭合括号，不进目录。"""
+    from app.api.bidding.drafts import _clean_format_title
+
+    assert _clean_format_title("序号") == ""
+    assert _clean_format_title("-第76页-") == ""
+    assert _clean_format_title("第76页") == ""
+    assert _clean_format_title("中小企业声明函（货物") == "中小企业声明函（货物）"
+    assert _clean_format_title("关于符合本国产品标准的声明函（如适用") == "关于符合本国产品标准的声明函"
+
+
+def test_cross_project_evidence_stripped(client):
+    """正文净化：饭堂项目里串入的银行数据中心/一卡通/建筑装修业绩被剥离。"""
+    headers = _headers(client)
+    pid = _seed_project(client, headers, "可交付-跨项目串料", industry="餐饮服务")
+    _seed_drafts(pid, [
+        "R001 我方在银行数据中心类项目中具备成熟实施经验，曾提供机房扩容与容灾方案，满足金融行业等保四级要求。"
+        "我方在智慧校园一卡通项目中提供涵盖教务、图书馆系统对接的完整方案。"
+        "我方完全响应本项要求，按招标文件规定执行。",
+    ])
+
+    preview = client.get(
+        f"/api/projects/{pid}/bid-doc/preview", headers=headers, params={"draft_version": 1}
+    ).json()["data"]
+    text = _all_paragraphs(preview)
+    for signal in ("银行数据中心", "机房扩容", "容灾", "等保四级", "智慧校园", "一卡通", "教务", "图书馆"):
+        assert signal not in text, f"跨项目串料未剥离：{signal}"
+    assert "我方完全响应本项要求" in text
+    # 净化后不该再触发内容类阻断
+    assert not any(b["code"] == "CROSS_PROJECT" for b in preview["readiness"]["blocking"])
+
+
+def test_self_disclosure_rewritten_to_todo(client):
+    """自曝口吻：内部核查状态改写为人工核实待填框，不出现"未定位到/部分符合/尚未达到"。"""
+    headers = _headers(client)
+    pid = _seed_project(client, headers, "可交付-自曝口吻")
+    _seed_drafts(pid, [
+        "R001 经核查，我方目前尚未提供对应的证明材料，现有证据中亦未定位到相关文件，故暂无法直接引用具体材料进行佐证。"
+        "本项判定为部分符合，企业业绩库24条尚未达到要求的30个业绩数量，存在缺口。"
+        "我方承诺：将严格按招标文件要求提供真实有效的证明材料，完全响应本项要求。",
+    ])
+
+    preview = client.get(
+        f"/api/projects/{pid}/bid-doc/preview", headers=headers, params={"draft_version": 1}
+    ).json()["data"]
+    text = _all_paragraphs(preview)
+    for signal in ("尚未提供", "未定位到", "暂无法", "部分符合", "尚未达到", "存在缺口"):
+        assert signal not in text, f"自曝口吻未净化：{signal}"
+    assert "本项证明材料请人工核实后补充真实情况" in text
+    assert "我方承诺" in text
+    assert not any(b["code"] == "SELF_DISCLOSURE" for b in preview["readiness"]["blocking"])
+
+
+def test_readiness_blocks_residual_content_pollution(client):
+    """兜底闸门：历史签发版本 sections_json 里残留的串料/自曝，readiness 应阻断。"""
+    from app.api.bidding.drafts import _readiness
+    from app.db.session import SessionLocal
+    from app.models.tender import TenderProject
+
+    headers = _headers(client)
+    pid = _seed_project(client, headers, "可交付-内容兜底", industry="餐饮服务")
+    with SessionLocal() as db:
+        project = db.get(TenderProject, pid)
+        sections = [{
+            "no": 1, "title": "技术应答",
+            "paragraphs": [
+                "R001 我方在银行数据中心项目中提供机房扩容与容灾方案。",
+                "R002 经核查，我方尚未提供证明材料，本项判定为部分符合。",
+            ],
+        }]
+        result = _readiness(project, sections)
+    assert not result["ready"]
+    codes = {b["code"] for b in result["blocking"]}
+    assert "CROSS_PROJECT" in codes and "SELF_DISCLOSURE" in codes
+
+
 def test_readiness_blocks_vague_placeholder_and_allows_todo(client):
     """交付闸门：含糊占位符硬拦截（422）；待填框放行签发但列入人工待办。"""
     headers = _headers(client)
@@ -216,3 +292,174 @@ def test_readiness_blocks_vague_placeholder_and_allows_todo(client):
     )
     assert sign_ok.status_code == 200, sign_ok.text
     assert sign_ok.json()["data"]["readiness"]["ready"] is True
+
+
+def test_softened_self_disclosure_variants_stripped(client):
+    """软化自曝变体：需说明的是/未附/拟补充/予以补足 等换皮口吻也须净化。"""
+    headers = _headers(client)
+    pid = _seed_project(client, headers, "可交付-软化自曝", industry="餐饮服务")
+    _seed_drafts(pid, [
+        "R014 我方已充分理解服务期限要求。需说明的是，当前应答材料中未附具体履约保障及考核支撑文件，"
+        "我方将在投标文件正式提交时补充相关证明材料。我方承诺严格按招标文件要求执行。",
+        "R121 我方理解招标要求为以保函形式交纳履约保证金。拟通过补充近三年同类项目业绩材料、"
+        "完善业绩清单及证明文件等方式予以补足，确保满足招标要求。我方承诺按招标文件要求执行。",
+    ])
+    preview = client.get(
+        f"/api/projects/{pid}/bid-doc/preview", headers=headers, params={"draft_version": 1}
+    ).json()["data"]
+    text = _all_paragraphs(preview)
+    for signal in ("需说明的是", "未附", "予以补足", "拟通过补充", "正式提交时补充"):
+        assert signal not in text, f"软化自曝变体未净化：{signal}"
+    assert "我方承诺" in text
+    assert not any(b["code"] == "SELF_DISCLOSURE" for b in preview["readiness"]["blocking"])
+
+
+def test_orphan_reference_sentence_stripped(client):
+    """指代孤儿：串料证据被删后遗留的"上述项目/同类工程"无根句须剥离，不误伤工程类项目。"""
+    headers = _headers(client)
+    # 饭堂项目（非工程）：指代孤儿应剥离
+    pid = _seed_project(client, headers, "可交付-指代孤儿", industry="餐饮服务")
+    _seed_drafts(pid, [
+        "R111 我方已充分理解实施方建议要求。上述项目均已完成并取得良好效果，"
+        "证明我方在同类工程实施方面具有成熟的管理体系与执行能力。我方承诺完全响应招标文件要求。",
+    ])
+    preview = client.get(
+        f"/api/projects/{pid}/bid-doc/preview", headers=headers, params={"draft_version": 1}
+    ).json()["data"]
+    text = _all_paragraphs(preview)
+    for signal in ("上述项目", "同类工程", "上述项目均已完成"):
+        assert signal not in text, f"指代孤儿未剥离：{signal}"
+    assert "我方承诺完全响应" in text
+    assert not any(b["code"] == "ORPHAN_REFERENCE" for b in preview["readiness"]["blocking"])
+
+
+def test_demo_identity_warns_but_allows_signing(client):
+    """演示企业身份：投标人身份段含"演示/DEMO"时软提示（人工待办），不拦截签发。"""
+    headers = _headers(client)
+    client.put(
+        "/api/company/profile",
+        headers=headers,
+        json={
+            "company_name": "智标科技（演示）有限公司",
+            "credit_code": "91440101MA5DEMO001",
+            "legal_person": "陈立",
+        },
+    )
+    pid = _seed_project(client, headers, "可交付-演示身份")
+    _seed_drafts(pid, ["我方完全响应"])
+    ready = client.get(
+        f"/api/projects/{pid}/bid-doc/readiness", headers=headers, params={"draft_version": 1}
+    ).json()["data"]
+    # 软提示：ready=True，演示标记进 manual_todo 而非 blocking
+    assert ready["ready"]
+    assert not any(b["code"] == "DEMO_IDENTITY" for b in ready["blocking"])
+    assert any(m["code"] == "DEMO_IDENTITY" for m in ready["manual_todo"])
+    demo_todo = next(m for m in ready["manual_todo"] if m["code"] == "DEMO_IDENTITY")
+    assert "替换" in demo_todo["message"] and "演示" in demo_todo["message"]
+    # 签发放行
+    sign = client.post(
+        f"/api/projects/{pid}/bid-doc/sign", headers=headers, json={"draft_version": 1}
+    )
+    assert sign.status_code == 200, sign.text
+    # 恢复真实档案，避免污染后续共享用例
+    client.put(
+        "/api/company/profile",
+        headers=headers,
+        json={"company_name": "云帆科技有限公司", "credit_code": "91440100YF20260001", "legal_person": "李云帆"},
+    )
+
+
+def test_section_label_no_duplicate_zhang(client):
+    """章节标签：用 no+title 生成"第1章 投标函"，不出现"第投标函章"。"""
+    from app.api.bidding.drafts import _sec_label
+
+    assert _sec_label({"no": 1, "title": "投标函"}) == "第1章 投标函"
+    assert _sec_label({"no": 2, "title": "技术应答"}) == "第2章 技术应答"
+    assert _sec_label({"no": 1, "title": "投标函章"}) == "第1章 投标函章"
+    assert _sec_label({"title": "无序号章"}) == "无序号章"
+    assert _sec_label({}) == "本章"
+
+
+def test_legal_demo_word_not_blocked(client):
+    """合法"演示功能"字样（技术方案）不触发演示身份拦截——只扫身份段。"""
+    from app.api.bidding.drafts import _readiness
+    from app.db.session import SessionLocal
+    from app.models.tender import TenderProject
+
+    headers = _headers(client)
+    pid = _seed_project(client, headers, "可交付-合法演示词")
+    with SessionLocal() as db:
+        project = db.get(TenderProject, pid)
+        sections = [{"no": 1, "title": "技术应答", "paragraphs": [
+            "R001 我方系统提供可视化演示功能与7×24小时运维服务，完全响应招标文件要求。",
+        ]}]
+        result = _readiness(project, sections)
+    assert result["ready"]
+    assert not any(b["code"] == "DEMO_IDENTITY" for b in result["blocking"])
+
+
+def test_readiness_skips_cross_signal_in_confirmed_material(client):
+    """人工确认的附件材料含行业词（如 ISO 认证范围含系统集成）不得当串料误伤，
+    但 RAG 应答正文（R 编号）里的同类词仍须硬拦截。"""
+    from app.api.bidding.drafts import _readiness, _MATERIAL_ATTACH_MARK
+    from app.db.session import SessionLocal
+    from app.models.tender import TenderProject
+
+    headers = _headers(client)
+    pid = _seed_project(client, headers, "可交付-材料行业词不误伤", industry="餐饮服务")
+    with SessionLocal() as db:
+        project = db.get(TenderProject, pid)
+        material_para = (
+            f"{_MATERIAL_ATTACH_MARK}ISO9001证书说明.txt：本公司通过ISO9001:2015质量管理体系认证，"
+            "认证范围软件开发、系统集成，有效期至2028年5月。"
+        )
+        sections = [{"no": 1, "title": "资格证明文件", "paragraphs": [material_para]}]
+        result = _readiness(project, sections)
+        assert result["ready"], result["blocking"]
+        assert not any(b["code"] == "CROSS_PROJECT" for b in result["blocking"])
+
+        # 防线仍在：同样词出现在 RAG 应答正文（R 编号）必须拦截
+        sections_bad = [{"no": 1, "title": "技术应答", "paragraphs": [
+            "R001 我方在银行数据中心项目中提供系统集成与容灾方案，完全响应。",
+        ]}]
+        result_bad = _readiness(project, sections_bad)
+        assert any(b["code"] == "CROSS_PROJECT" for b in result_bad["blocking"])
+
+
+def test_docx_heading_styles_unified_cjk_bold():
+    """封面标题/目录/章标题字重与中文字体统一——修复 Word 内置标题样式
+    只设西文字体、中文回退主题 Light 字体导致的"有的粗有的细"。
+
+    验收：Title / Heading 1 / Normal 三档样式的 eastAsia 均为 SimSun，
+    Title 与 Heading 1 显式 bold=True，正文 Normal 非粗体。"""
+    import io
+    from docx import Document
+    from docx.oxml.ns import qn
+    from app.api.bidding.drafts import _build_docx_bytes
+
+    class _P:
+        name = "饭堂服务项目"
+        tender_no = "GPCGD262202FG351F"
+        tenderer = "广东省戒毒管理干部学校"
+
+    sections = [{"no": 1, "title": "投标函", "paragraphs": ["我方郑重声明。"]}]
+    data = _build_docx_bytes(_P(), sections)
+    doc = Document(io.BytesIO(data))
+
+    def ea(style):
+        rpr = style.element.rPr
+        return rpr.rFonts.get(qn("w:eastAsia")) if rpr is not None and rpr.rFonts is not None else None
+
+    title = doc.styles["Title"]
+    h1 = doc.styles["Heading 1"]
+    normal = doc.styles["Normal"]
+    assert ea(title) == "SimSun" and title.font.bold is True
+    assert ea(h1) == "SimSun" and h1.font.bold is True
+    assert ea(normal) == "SimSun"
+    # 封面标题 / 目录标题 / 正文章标题都用加粗标题样式；目录条目保持 Normal 不加粗
+    assert doc.paragraphs[0].style.name == "Title"
+    assert doc.paragraphs[2].style.name == "Heading 1"  # "目录"
+    body_heads = [p for p in doc.paragraphs if p.text.strip() == "第1章 投标函"]  # 正文单空格
+    toc_entries = [p for p in doc.paragraphs if p.text.strip() == "第1章  投标函"]  # 目录双空格
+    assert body_heads and all(p.style.name == "Heading 1" for p in body_heads)
+    assert toc_entries and all(p.style.name == "Normal" for p in toc_entries)

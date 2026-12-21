@@ -450,3 +450,32 @@ class CompanyMaterialFile(Base):
     file_path: Mapped[str] = mapped_column(String(512), default="")
     remark: Mapped[str] = mapped_column(String(512), default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class MaterialChapterBinding(Base):
+    """材料-章节绑定：导入文件经 AI 识别归类后，人工确认才填入标书对应章节。
+
+    AI 只生成 pending 建议（章节归属/摘要/置信度），绝不直接落进签发快照；
+    人工 confirm 后状态转 confirmed，标书组装只读取 confirmed 绑定。
+    归属维度：project_id + owner_id（项目归属人），禁止跨租户读写。
+    """
+
+    __tablename__ = "material_chapter_binding"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    project_id: Mapped[int] = mapped_column(Integer, index=True)
+    owner_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    material_id: Mapped[int] = mapped_column(Integer, index=True)  # -> company_material_file.id
+    file_name: Mapped[str] = mapped_column(String(255), default="")
+    file_path: Mapped[str] = mapped_column(String(512), default="")
+    chapter_no: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    chapter_title: Mapped[str] = mapped_column(String(255), default="")
+    status: Mapped[str] = mapped_column(String(16), default="pending", index=True)  # pending/confirmed/rejected
+    match_source: Mapped[str] = mapped_column(String(16), default="rule")  # rule/ai/manual
+    confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    summary: Mapped[str] = mapped_column(Text, default="")  # 材料内容摘要（人工核对用）
+    note: Mapped[str] = mapped_column(String(512), default="")  # 识别理由/人工备注
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (UniqueConstraint("project_id", "material_id", name="uq_material_binding_project"),)

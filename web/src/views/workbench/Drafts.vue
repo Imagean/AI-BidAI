@@ -44,6 +44,73 @@
       </el-table>
     </el-card>
 
+    <el-card style="margin-top: 12px">
+      <template #header>
+        <div class="mat-header">
+          <span>材料导入与确认</span>
+          <span class="hint" style="margin-left: 8px">导入文件 → AI 识别章节 → 人工确认后才填入标书</span>
+          <div style="margin-left: auto; display: flex; gap: 8px">
+            <el-upload
+              :auto-upload="true"
+              :http-request="uploadMaterial"
+              accept=".pdf,.docx,.doc,.txt,.png,.jpg,.jpeg"
+              :show-file-list="false"
+            >
+              <el-button type="primary" size="small" :disabled="!pid" :loading="uploading">导入材料文件</el-button>
+            </el-upload>
+            <el-button size="small" :disabled="!pid || !signedVersions.length" :loading="exportingBundle" @click="exportBundle">导出含附件包</el-button>
+          </div>
+        </div>
+      </template>
+      <el-alert
+        v-if="pendingCount > 0"
+        type="warning"
+        :closable="false"
+        show-icon
+        :title="`有 ${pendingCount} 份材料待人工确认，未确认的不会写入标书`"
+        style="margin-bottom: 12px"
+      />
+      <el-table :data="bindings" v-loading="bindingsLoading" size="small">
+        <el-table-column prop="file_name" label="材料文件" min-width="180" show-overflow-tooltip />
+        <el-table-column label="AI 识别章节" min-width="200">
+          <template #default="{ row }">
+            <template v-if="row.status === 'pending'">
+              <el-input-number v-model="row.editChapterNo" :min="1" :max="99" size="small" controls-position="right" style="width: 70px" />
+              <el-input v-model="row.editChapterTitle" size="small" placeholder="章节标题（可选）" style="width: 130px; margin-left: 6px" />
+            </template>
+            <span v-else>第{{ row.chapter_no }}章 {{ row.chapter_title }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column label="置信度" width="90">
+          <template #default="{ row }">
+            <el-tag size="small" :type="row.confidence >= 0.7 ? 'success' : row.confidence >= 0.5 ? 'warning' : 'danger'">
+              {{ row.confidence }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="来源" width="80">
+          <template #default="{ row }">{{ MATCH_LABEL[row.match_source] || row.match_source }}</template>
+        </el-table-column>
+        <el-table-column prop="summary" label="内容摘要" min-width="220" show-overflow-tooltip />
+        <el-table-column label="状态" width="90">
+          <template #default="{ row }">
+            <el-tag size="small" :type="STATUS_TAG[row.status] || 'info'">{{ STATUS_LABEL[row.status] || row.status }}</el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column label="操作" width="150" fixed="right">
+          <template #default="{ row }">
+            <template v-if="row.status === 'pending'">
+              <el-button link type="success" @click="confirmBinding(row, 'confirmed')">确认填入</el-button>
+              <el-button link type="danger" @click="confirmBinding(row, 'rejected')">驳回</el-button>
+            </template>
+            <el-button v-else link type="primary" @click="confirmBinding(row, 'pending')">撤销</el-button>
+            <el-button link @click="deleteBinding(row)">删除</el-button>
+          </template>
+        </el-table-column>
+      </el-table>
+      <div v-if="!bindings.length" class="hint" style="padding: 12px 0">暂无材料。点击右上角「导入材料文件」，AI 会自动识别归属章节并暂存为待确认。</div>
+    </el-card>
+
     <el-row :gutter="12" style="margin-top: 12px">
       <el-col :span="12">
         <el-card header="草稿版本">
@@ -189,7 +256,7 @@
 <script setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
-import request from '../../api/request'
+import request, { formatApiError } from '../../api/request'
 
 const projects = ref([])
 const pid = ref(null)
@@ -238,6 +305,15 @@ const signDialog = ref(false)
 const signNote = ref('')
 const signLoading = ref(false)
 
+const bindings = ref([])
+const bindingsLoading = ref(false)
+const uploading = ref(false)
+const exportingBundle = ref(false)
+const MATCH_LABEL = { rule: '规则', ai: 'AI', manual: '人工' }
+const STATUS_LABEL = { pending: '待确认', confirmed: '已确认', rejected: '已驳回' }
+const STATUS_TAG = { pending: 'warning', confirmed: 'success', rejected: 'info' }
+const pendingCount = computed(() => bindings.value.filter((b) => b.status === 'pending').length)
+
 const COMPARE_LABEL = { added: '新增', removed: '删除', changed: '修改', same: '未变' }
 const COMPARE_TYPE = { added: 'success', removed: 'danger', changed: 'warning', same: 'info' }
 
@@ -257,6 +333,7 @@ function onProjectChange() {
   versions.value = []
   drafts.value = []
   signedVersions.value = []
+  bindings.value = []
   currentVersion.value = null
   loadAll()
 }
@@ -264,7 +341,7 @@ function onProjectChange() {
 async function loadAll() {
   if (!pid.value) return
   await loadVersions()
-  await Promise.all([loadDrafts(), loadSigned()])
+  await Promise.all([loadDrafts(), loadSigned(), loadBindings()])
 }
 
 async function loadVersions() {
@@ -296,6 +373,100 @@ async function loadSigned() {
   if (!pid.value) return
   const data = await request.get(`/projects/${pid.value}/bid-doc/versions`)
   signedVersions.value = Array.isArray(data) ? data : []
+}
+
+async function loadBindings() {
+  if (!pid.value) {
+    bindings.value = []
+    return
+  }
+  bindingsLoading.value = true
+  try {
+    const data = await request.get(`/projects/${pid.value}/material-bindings`)
+    bindings.value = (Array.isArray(data) ? data : []).map((b) => ({
+      ...b,
+      editChapterNo: b.chapter_no || 1,
+      editChapterTitle: b.chapter_title || '',
+    }))
+  } finally {
+    bindingsLoading.value = false
+  }
+}
+
+async function uploadMaterial({ file }) {
+  if (!pid.value) return
+  uploading.value = true
+  try {
+    const form = new FormData()
+    form.append('file', file)
+    form.append('use_ai', 'true')
+    const data = await request.post(`/projects/${pid.value}/materials/import`, form, {
+      headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: 120000,
+    })
+    const label = MATCH_LABEL[data.match_source] || data.match_source
+    ElMessage.success(`已导入「${data.file_name}」，AI 识别为${data.chapter_no ? `第${data.chapter_no}章` : '待定'}（${label}，置信度 ${data.confidence}），请人工确认`)
+    await loadBindings()
+  } catch (e) {
+    ElMessage.error('材料导入失败：' + formatApiError(e))
+  } finally {
+    uploading.value = false
+  }
+}
+
+async function confirmBinding(row, status) {
+  try {
+    const payload = { status }
+    if (status === 'confirmed') {
+      payload.chapter_no = row.editChapterNo
+      payload.chapter_title = row.editChapterTitle || undefined
+    }
+    const data = await request.post(`/projects/${pid.value}/material-bindings/${row.id}/confirm`, payload)
+    ElMessage.success(status === 'confirmed' ? `已确认「${data.file_name}」填入第${data.chapter_no}章` : '已更新状态')
+    await loadBindings()
+    await loadSigned()
+  } catch (e) {
+    ElMessage.error('操作失败：' + formatApiError(e))
+  }
+}
+
+async function deleteBinding(row) {
+  try {
+    await request.delete(`/projects/${pid.value}/material-bindings/${row.id}`)
+    ElMessage.success('已删除材料绑定')
+    await loadBindings()
+  } catch (e) {
+    ElMessage.error('删除失败：' + formatApiError(e))
+  }
+}
+
+async function exportBundle() {
+  exportingBundle.value = true
+  try {
+    const resp = await fetch(
+      `/api/projects/${pid.value}/bid-doc/export-bundle?signed_version=${signedVersions[0].version}`,
+      { headers: { Authorization: `Bearer ${localStorage.getItem('token') || ''}` } }
+    )
+    if (!resp.ok) {
+      const err = await resp.json().catch(() => ({}))
+      throw new Error(err.detail?.message || err.detail || `HTTP ${resp.status}`)
+    }
+    const blob = await resp.blob()
+    const cd = resp.headers.get('Content-Disposition') || ''
+    const m = cd.match(/filename\*=UTF-8''([^;]+)/)
+    const name = m ? decodeURIComponent(m[1]) : `${pid.value}-投标文件含附件包.zip`
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = name
+    a.click()
+    URL.revokeObjectURL(url)
+    ElMessage.success('已导出含附件包（标书 + 已确认材料原件）')
+  } catch (e) {
+    ElMessage.error('导出失败：' + (e?.message || '未知错误'))
+  } finally {
+    exportingBundle.value = false
+  }
 }
 
 async function generate(newVersion, model = draftModel.value, silent = false) {
@@ -394,11 +565,23 @@ function openSign() {
   signDialog.value = true
 }
 
-async function fetchReadiness(draftVersion = currentVersion.value) {
-  if (!pid.value || !draftVersion) return null
-  return await request.get(`/projects/${pid.value}/bid-doc/readiness`, {
-    params: { draft_version: draftVersion },
-  })
+// 交付闸门预检：尽力而为。旧后端无此端点时静默返回 null，
+// 不阻断签发/导出（真正的硬拦截在后端 sign/export 端点）。
+async function fetchReadiness(opts = {}) {
+  if (!pid.value) return null
+  if (opts.signed_version == null && !opts.draft_version && !currentVersion.value) return null
+  try {
+    return await request.get(`/projects/${pid.value}/bid-doc/readiness`, {
+      params: {
+        draft_version: opts.draft_version ?? (opts.signed_version == null ? currentVersion.value : undefined),
+        signed_version: opts.signed_version,
+      },
+      silent: true,
+    })
+  } catch (e) {
+    // 预检不可用（404 旧后端 / 网络抖动）→ 降级放行，交由后端硬拦截兜底
+    return null
+  }
 }
 
 async function confirmSign() {
@@ -432,12 +615,10 @@ async function confirmSign() {
 async function exportDocx(signedVersion = null) {
   exporting.value = true
   try {
-    // 导出前交付闸门：已签发版本若仍含污染，后端会拦截；前端先给出友好提示
+    // 导出前交付闸门：已签发版本若仍含污染，后端会拦截；前端尽力预检给出友好提示
     if (signedVersion) {
-      const ready = await request.get(`/projects/${pid.value}/bid-doc/readiness`, {
-        params: { signed_version: signedVersion },
-      })
-      if (!ready.ready) {
+      const ready = await fetchReadiness({ signed_version: signedVersion })
+      if (ready && !ready.ready) {
         ElMessage.error(`该版本存在 ${ready.blocking_count} 处阻断项，无法导出：${ready.blocking[0]?.message || ''}`)
         return
       }
@@ -483,4 +664,5 @@ onUnmounted(() => clearInterval(asyncTimer))
 .paper h2 { font-size: 18px; margin: 0 0 16px; text-align: center; }
 .paper p { margin: 0 0 10px; text-indent: 2em; }
 .rd-line { font-size: 12px; line-height: 1.7; }
+.mat-header { display: flex; align-items: center; width: 100%; }
 </style>

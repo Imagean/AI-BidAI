@@ -1,5 +1,10 @@
 # 智标 BidAI - AI 招投标智能助手
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![CI](https://github.com/Imagean/AI-BidAI/actions/workflows/ci.yml/badge.svg)](https://github.com/Imagean/AI-BidAI/actions/workflows/ci.yml)
+[![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/)
+[![Vue 3](https://img.shields.io/badge/vue-3-42b883.svg)](https://vuejs.org/)
+
 覆盖「商机发现 → 投标决策 → 标书编制 → 递交前检查」全链路的 AI 招投标平台。项目定位为求职作品集 + 企业级交付标准，包含 4 个后端服务、1 个前端应用和完整的异步任务 / 评测 / 部署体系。
 
 - 需求文档：[PRD.md](PRD.md)
@@ -282,3 +287,12 @@ alembic downgrade -1
 - Redis / Celery 依赖已预留，当前队列使用数据库实现，便于单机演示与多 worker 水平扩容。
 - 扫描件 OCR、Embedding 模型首次运行需联网下载。
 - 评测标注数据为公开招投标数据构建，评测结论见 [docs/02-评测报告.md](docs/02-评测报告.md)。
+
+---
+
+## 11. 开源许可与数据说明
+
+- **许可证**：[MIT License](LICENSE)，允许自由使用、修改、商用与再分发，请保留版权声明。
+- **安全提示**：仓库内 `.env.example` 仅为配置模板；`config.py` 中的默认管理员密码仅用于本地开发演示。部署到任何非本机环境前，务必通过环境变量覆盖 `JWT_SECRET` 与 `SEED_ADMIN_PASSWORD`（服务在 `prod` 模式下会拒绝弱密码并阻止启动）。请勿将填好密钥的 `.env` 提交到仓库。
+- **数据来源**：`data/real/` 与 `data/eval/` 中的评测样本整理自中国政府采购网等公开招标公告，仅用于算法评测与学术研究。公告中的联系人姓名、电话与邮箱归原发布单位及个人所有，如需对外商用或再分发，请自行脱敏并遵守相关数据保护规定。
+- **免责声明**：本工具生成的标书草稿、符合性自查与评分测算仅供参考，正式投标前须由人工复核，AI 不替用户编造资质、业绩或签章信息。

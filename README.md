@@ -7,6 +7,8 @@
 
 覆盖「商机发现 → 投标决策 → 标书编制 → 递交前检查」全链路的 AI 招投标平台。项目定位为求职作品集 + 企业级交付标准，包含 4 个后端服务、1 个前端应用和完整的异步任务 / 评测 / 部署体系。
 
+![智标 BidAI 工作台首页](docs/images/home.png)
+
 - 需求文档：[PRD.md](PRD.md)
 - 数据库设计：[docs/05-数据库设计.md](docs/05-数据库设计.md)
 - 架构设计：[docs/06-架构设计.md](docs/06-架构设计.md)
@@ -296,3 +298,4 @@ alembic downgrade -1
 - **安全提示**：仓库内 `.env.example` 仅为配置模板；`config.py` 中的默认管理员密码仅用于本地开发演示。部署到任何非本机环境前，务必通过环境变量覆盖 `JWT_SECRET` 与 `SEED_ADMIN_PASSWORD`（服务在 `prod` 模式下会拒绝弱密码并阻止启动）。请勿将填好密钥的 `.env` 提交到仓库。
 - **数据来源**：`data/eval/` 中的评测样本整理自中国政府采购网等公开招标公告，仅用于算法评测与学术研究。含公告原始联系人信息的 `data/real/`（真实招标原文与标注队列）不随仓库公开，可在本地用 `scripts/extract_real_tender_texts.py` 与 `scripts/build_tender_requirements.py` 自行重建；评测结论见 [docs/02-评测报告.md](docs/02-评测报告.md)。
 - **免责声明**：本工具生成的标书草稿、符合性自查与评分测算仅供参考，正式投标前须由人工复核，AI 不替用户编造资质、业绩或签章信息。
+- **参与贡献**：欢迎通过 Issue 模板（缺陷报告 / 功能建议）反馈，或提交 PR，详见 [CONTRIBUTING.md](CONTRIBUTING.md)。

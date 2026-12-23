@@ -12,6 +12,7 @@ import signal
 import socket
 import sys
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 
 from app.tasks import queue
 from app.tasks.handlers import HANDLERS
@@ -67,14 +68,17 @@ def ensure_schema() -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="智标 BidAI 异步任务 worker")
     parser.add_argument("--once", action="store_true", help="只处理一条任务后退出")
-    parser.add_argument("--poll", type=float, default=1.0, help="轮询间隔秒数")
+    parser.add_argument("--poll", type=float, default=0.3, help="队列空闲时的轮询间隔秒数")
+    parser.add_argument(
+        "--concurrency", type=int, default=3, help="单进程内并行执行的任务数（默认 3）"
+    )
     args = parser.parse_args()
 
     ensure_schema()
     worker_id = f"{socket.gethostname()}-{os.getpid()}"
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
-    logger.info("worker 启动：%s", worker_id)
+    logger.info("worker 启动：%s（并发 %s，轮询 %ss）", worker_id, args.concurrency, args.poll)
 
     if args.once:
         queue.reclaim_stale()
@@ -86,17 +90,38 @@ def main() -> None:
     if reclaimed:
         logger.info("启动时回收僵尸任务 %s 条", reclaimed)
     last_reclaim = time.time()
-    while not _STOP:
-        if time.time() - last_reclaim > 60:
-            queue.reclaim_stale()
-            last_reclaim = time.time()
+    poll = max(0.1, args.poll)
+
+    def _safe_process() -> int | None:
         try:
-            handled = process_one(worker_id)
+            return process_one(worker_id)
         except Exception as exc:  # noqa: BLE001 数据库短暂不可用不应导致 worker 退出
             logger.warning("领取任务异常，稍后重试：%s", exc)
-            handled = None
-        if handled is None:
-            time.sleep(max(0.1, args.poll))
+            return None
+
+    if args.concurrency <= 1:
+        while not _STOP:
+            if time.time() - last_reclaim > 60:
+                queue.reclaim_stale()
+                last_reclaim = time.time()
+            if _safe_process() is None:
+                time.sleep(poll)
+    else:
+        # 多车道消费：各 handler 使用独立 SessionLocal，queue.claim_next 靠原子 UPDATE 抢占，
+        # 因此同一 worker 内多条长任务（抽取/自查/草稿）可并行执行而不重复领取。
+        with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
+            futures: set = set()
+            while not _STOP:
+                if time.time() - last_reclaim > 60:
+                    queue.reclaim_stale()
+                    last_reclaim = time.time()
+                while len(futures) < args.concurrency and not _STOP:
+                    futures.add(pool.submit(_safe_process))
+                if not futures:
+                    break
+                done, futures = wait(futures, timeout=poll, return_when=FIRST_COMPLETED)
+                if not any(f.result() for f in done):
+                    time.sleep(poll)
     logger.info("worker 退出：%s", worker_id)
 
 

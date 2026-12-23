@@ -4,6 +4,7 @@ import json
 import os
 import re
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from fastapi import HTTPException
@@ -217,6 +218,8 @@ EXTRACT_SYSTEM_PROMPT = """你是招投标文件分析专家。从给定的招�
 
 # 分段 LLM 抽取参数：按字符预算分批，覆盖整份文件（不再固定截断批数）
 EXTRACT_BATCH_CHARS = 6000
+# 批次并行度：长招标文件可由串行改为多批并发，结果按批次顺序合并保证确定性
+EXTRACT_BATCH_WORKERS = max(1, min(8, int(os.getenv("BIDAI_EXTRACT_WORKERS", "4"))))
 
 
 def _star_patterns(rules: dict | None) -> tuple[re.Pattern, re.Pattern]:
@@ -330,19 +333,29 @@ def _llm_extract_requirements(chunks) -> list[dict] | None:
     if current:
         batches.append(current)
 
-    out: list[dict] = []
-    succeeded = False
-    for batch in batches:
+    def _extract_batch(batch: list[str]) -> list[dict] | None:
         prompt = f"{EXTRACT_SYSTEM_PROMPT}\n\n招标文件文本：\n" + "\n".join(batch)
         raw = llm.llm_chat(prompt, timeout=120.0, scene="extract")
         arr = parse_llm_array(raw)
         if arr is None:
+            return None
+        return [n for it in arr if (n := _normalize_llm_item(it)) is not None]
+
+    # 并发提交各批次，map 按批次顺序回收结果，保证条款顺序与串行版一致
+    workers = min(EXTRACT_BATCH_WORKERS, len(batches))
+    if workers <= 1:
+        batch_results = [_extract_batch(b) for b in batches]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            batch_results = list(pool.map(_extract_batch, batches))
+
+    out: list[dict] = []
+    succeeded = False
+    for items in batch_results:
+        if items is None:
             continue
         succeeded = True
-        for it in arr:
-            normalized = _normalize_llm_item(it)
-            if normalized:
-                out.append(normalized)
+        out.extend(items)
     return out if succeeded and out else ([] if succeeded else None)
 
 

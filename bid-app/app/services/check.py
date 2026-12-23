@@ -2,7 +2,9 @@
 
 从 app.api.bidding 拆出，供 HTTP 路由与 LangGraph 流水线共用（避免流水线反向依赖 API 层）。
 """
+import os
 import re
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime
 
 from app.core import llm
@@ -12,6 +14,9 @@ from app.core.money import parse_amount_wan
 from app.models.bidding import CompanyCert, CompanyPerformance
 
 settings = get_settings()
+# 批量判定切片：单次超长 prompt 易超时/截断，分批并行降低尾延迟与失败率
+LLM_CHECK_BATCH_SIZE = max(5, min(60, int(os.getenv("BIDAI_CHECK_BATCH_SIZE", "25"))))
+LLM_CHECK_WORKERS = max(1, min(4, int(os.getenv("BIDAI_CHECK_WORKERS", "4"))))
 
 CERT_LEVELS = ("特级", "一级", "二级", "三级", "甲级", "乙级")
 
@@ -500,36 +505,52 @@ def llm_check_verdicts(
             f"- 员工人数：{profile.get('employees') or 0}",
             f"- 银行资信：{profile.get('bank_credit') or '未填写'}",
         ]
-    req_lines = [f"{i+1}. {r.content[:120]}" for i, r in enumerate(requirements)]
-    prompt = (
+    company_block = (
         f"{CHECK_PROMPT}\n\n【企业资料-资质证书】\n" + "\n".join(cert_lines)
         + "\n【企业资料-人员证书】\n" + "\n".join(staff_lines)
         + "\n【企业资料-基本信息/财务】\n" + ("\n".join(profile_lines) if profile_lines else "-（空）")
         + "\n【企业资料-业绩】\n" + "\n".join(perf_lines)
-        + "\n【投标要求】\n" + "\n".join(req_lines)
+        + "\n【投标要求】\n"
     )
-    raw = llm.llm_chat(prompt, timeout=180.0, scene="judge", meta=meta)
-    arr = parse_llm_array(raw)
-    if not arr:
-        return {}
+    batches = [
+        requirements[i : i + LLM_CHECK_BATCH_SIZE]
+        for i in range(0, len(requirements), LLM_CHECK_BATCH_SIZE)
+    ]
+
+    def _judge_batch(batch: list) -> tuple[list, dict]:
+        lines = [f"{i+1}. {r.content[:120]}" for i, r in enumerate(batch)]
+        batch_meta: dict = {}
+        raw = llm.llm_chat(company_block + "\n".join(lines), timeout=180.0, scene="judge", meta=batch_meta)
+        return parse_llm_array(raw) or [], batch_meta
+
+    if len(batches) == 1:
+        batch_results = [_judge_batch(batches[0])]
+    else:
+        with ThreadPoolExecutor(max_workers=min(LLM_CHECK_WORKERS, len(batches))) as pool:
+            batch_results = list(pool.map(_judge_batch, batches))
+
     valid_verdicts = {"pass", "partial", "fail", "insufficient"}
     out: dict[int, dict] = {}
-    for it in arr:
-        if not isinstance(it, dict):
-            continue
-        verdict = it.get("verdict")
-        content_key = str(it.get("content", "")).strip()
-        if verdict not in valid_verdicts or not content_key:
-            continue
-        # 按"要求原文前20字"匹配回 requirement
-        for r in requirements:
-            if r.content[:20] == content_key or content_key in r.content[:40]:
-                out[r.id] = {
-                    "verdict": verdict,
-                    "reason": str(it.get("reason", ""))[:200],
-                    "company_evidence": str(it.get("company_evidence", ""))[:300],
-                }
-                break
+    for arr, batch_meta in batch_results:
+        if isinstance(meta, dict) and not meta.get("model") and batch_meta.get("model"):
+            meta["model"] = batch_meta["model"]
+            meta["stub"] = batch_meta.get("stub", False)
+        for it in arr:
+            if not isinstance(it, dict):
+                continue
+            verdict = it.get("verdict")
+            content_key = str(it.get("content", "")).strip()
+            if verdict not in valid_verdicts or not content_key:
+                continue
+            # 按"要求原文前20字"匹配回 requirement
+            for r in requirements:
+                if r.content[:20] == content_key or content_key in r.content[:40]:
+                    out[r.id] = {
+                        "verdict": verdict,
+                        "reason": str(it.get("reason", ""))[:200],
+                        "company_evidence": str(it.get("company_evidence", ""))[:300],
+                    }
+                    break
     return out
 
 

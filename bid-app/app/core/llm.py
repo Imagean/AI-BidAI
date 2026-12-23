@@ -9,6 +9,12 @@ from app.core.config import get_settings
 
 logger = logging.getLogger(__name__)
 
+# 复用 HTTP 连接池：避免每次 LLM 调用都重建 TCP/TLS 连接（并发抽取/自查/草稿时收益显著）
+# 线程安全；max_connections 与并发批次上限匹配，保留连接 30 秒。
+_HTTP_CLIENT = httpx.Client(
+    limits=httpx.Limits(max_connections=32, max_keepalive_connections=16, keepalive_expiry=30.0),
+)
+
 
 def llm_chat(
     prompt: str,
@@ -30,7 +36,7 @@ def llm_chat(
         payload["provider"] = provider
     try:
         headers = {"X-API-Key": settings.GATEWAY_API_KEY} if settings.GATEWAY_API_KEY else None
-        resp = httpx.post(settings.LLM_GATEWAY_URL, json=payload, headers=headers, timeout=timeout)
+        resp = _HTTP_CLIENT.post(settings.LLM_GATEWAY_URL, json=payload, headers=headers, timeout=timeout)
         resp.raise_for_status()
         result = resp.json()
         data = result.get("data") or {}

@@ -1,4 +1,7 @@
 """标书应答草稿生成服务（API 路由与后台任务共用）。"""
+import os
+from concurrent.futures import ThreadPoolExecutor
+
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
@@ -12,6 +15,8 @@ from app.models.bidding import AnswerAsset, BidDraft, CheckResult, RequirementIt
 from app.models.tender import TenderProject
 
 settings = get_settings()
+# 逐条草稿的并行度：每条要求需 1 次 RAG + 1 次 LLM，串行耗时随要求数线性增长
+DRAFT_WORKERS = max(1, min(8, int(os.getenv("BIDAI_DRAFT_WORKERS", "4"))))
 
 DRAFT_PROMPT = """你是投标文件编写专家。请针对下面的招标要求，写一段点对点应答草稿（150~250字）。
 
@@ -26,6 +31,74 @@ DRAFT_PROMPT = """你是投标文件编写专家。请针对下面的招标要�
 【判定】{verdict}（{reason}）
 【我方证据】{evidence}
 【可参考历史应答】{asset}"""
+
+
+def _asset_text_from_hits(hits: list, allowed_assets: dict) -> str:
+    """从向量命中结果中取归属内的中标历史应答；归属字典由主线程预取，避免跨线程访问 Session。"""
+    if not hits:
+        return ""
+    try:
+        asset_id = int(str(hits[0].get("id") or "").replace("asset-", ""))
+    except (TypeError, ValueError):
+        return ""
+    owned = allowed_assets.get(asset_id)
+    if owned is not None and owned.won:
+        return f"历史中标应答「{owned.title}」：{owned.content[:200]}"
+    return ""
+
+
+def _build_draft_content(
+    r, req, answer_templates: dict, allowed_assets: dict, model: str
+) -> tuple[str, str, str]:
+    """纯计算：模板 + 资产 RAG + LLM 组合；不触碰数据库 Session，可在线程池并行。"""
+    verdict_text = "已完成满足" if r.verdict == "pass" else "基本满足"
+    template = answer_templates.get(req.category) or "针对贵方第{item_no}项要求：{requirement}。我方{verdict_text}，并承诺按要求执行。"
+    try:
+        content = template.format(item_no=req.item_no, requirement=req.content, verdict_text=verdict_text)
+    except (KeyError, IndexError, ValueError):
+        content = f"针对贵方第{req.item_no}项要求：{req.content}。我方{verdict_text}，并承诺按要求执行。"
+    source = "template"
+    llm_model_name = ""
+    evidence_text = (r.company_evidence or "").strip()
+    from app.rag import query as rag_query
+
+    asset_text = _asset_text_from_hits(
+        rag_query("assets", req.content, n=1, min_similarity=0.4), allowed_assets
+    )
+    if model != "template" and (settings.LLM_API_KEY or model == "finetune"):
+        kwargs: dict = {"timeout": 90.0, "scene": "draft"}
+        if model == "finetune":
+            kwargs["provider"] = "local"
+        elif model == "api":
+            kwargs["provider"] = "api"
+        meta: dict = {}
+        llm_text = llm.llm_chat(
+            DRAFT_PROMPT.format(
+                content=req.content[:500],
+                verdict=r.verdict,
+                reason=(r.reason or "")[:100],
+                evidence=(r.company_evidence or "未提供")[:300],
+                asset=asset_text or "无",
+            ),
+            meta=meta,
+            **kwargs,
+        )
+        if llm_text and len(llm_text.strip()) >= 20:
+            return llm_text.strip(), ("finetune" if model == "finetune" else "llm"), str(meta.get("model") or "")
+    if r.verdict == "partial":
+        content = (
+            "澄清说明框架：\n"
+            f"1. 已具备：{evidence_text or '企业现有资料'}\n"
+            f"2. 尚缺/待澄清：{r.reason or '相关证明材料尚需补充'}\n"
+            "3. 拟补充措施：我方将在答疑/补遗阶段提交上述证明材料并作书面澄清。\n"
+            f"应答要点：{content}"
+        )
+    elif evidence_text and "我方证据" not in content:
+        content = f"{content}（我方证据：{evidence_text}）"
+    if asset_text:
+        source = "asset"
+        content += f"\n参考{asset_text}"
+    return content, source, llm_model_name
 
 
 def drafts_generate_service(
@@ -57,79 +130,35 @@ def _drafts_generate_locked(
         for t in (get_config_value(db, "answer_templates") or [])
         if isinstance(t, dict) and t.get("category")
     }
-    created = 0
-    sources: dict[str, int] = {}
+    # 主线程一次性预取归属内历史资产：并行任务只读此字典，不触碰 SQLAlchemy Session
+    allowed_assets = {
+        a.id: a
+        for a in filter_by_owner(db.query(AnswerAsset), AnswerAsset.owner_id, user).all()
+    }
+    pending: list[tuple] = []
     for r in results:
         if not new_version and r.requirement_id in existing_req_ids:
             continue
         req = db.get(RequirementItem, r.requirement_id)
         if req is None:
             continue
-        verdict_text = "已完成满足" if r.verdict == "pass" else "基本满足"
-        template = answer_templates.get(req.category) or "针对贵方第{item_no}项要求：{requirement}。我方{verdict_text}，并承诺按要求执行。"
-        try:
-            content = template.format(item_no=req.item_no, requirement=req.content, verdict_text=verdict_text)
-        except (KeyError, IndexError, ValueError):
-            content = f"针对贵方第{req.item_no}项要求：{req.content}。我方{verdict_text}，并承诺按要求执行。"
-        source = "template"
-        llm_model_name = ""
-        evidence_text = (r.company_evidence or "").strip()
-        # 资产侧 RAG：检索相似历史应答，命中则复用（PRD F10）
-        from app.rag import query as rag_query
+        pending.append((r, req))
+        existing_req_ids.add(r.requirement_id)
 
-        asset_text = ""
-        asset_hits = rag_query("assets", req.content, n=1, min_similarity=0.4)
-        if asset_hits:
-            owned_asset = None
-            try:
-                asset_id = int(str(asset_hits[0].get("id") or "").replace("asset-", ""))
-            except (TypeError, ValueError):
-                asset_id = None
-            if asset_id is not None:
-                # 归属隔离：向量集合全局共享，命中后必须回查资产归属，禁止复用他人历史应答
-                owned_asset = filter_by_owner(
-                    db.query(AnswerAsset).filter(AnswerAsset.id == asset_id), AnswerAsset.owner_id, user
-                ).first()
-            if owned_asset is not None and owned_asset.won:
-                asset_text = f"历史中标应答「{owned_asset.title}」：{owned_asset.content[:200]}"
-        # 本地微调模型不依赖云端 LLM_API_KEY（网关 local provider）
-        if model != "template" and (settings.LLM_API_KEY or model == "finetune"):
-            kwargs: dict = {"timeout": 90.0, "scene": "draft"}
-            if model == "finetune":
-                kwargs["provider"] = "local"
-            elif model == "api":
-                kwargs["provider"] = "api"
-            meta: dict = {}
-            llm_text = llm.llm_chat(
-                DRAFT_PROMPT.format(
-                    content=req.content[:500],
-                    verdict=r.verdict,
-                    reason=(r.reason or "")[:100],
-                    evidence=(r.company_evidence or "未提供")[:300],
-                    asset=asset_text or "无",
-                ),
-                meta=meta,
-                **kwargs,
-            )
-            if llm_text and len(llm_text.strip()) >= 20:
-                content = llm_text.strip()
-                source = "finetune" if model == "finetune" else "llm"
-                llm_model_name = str(meta.get("model") or "")
-        if source not in ("llm", "finetune"):
-            if r.verdict == "partial":
-                # 部分符合：给出结构化澄清说明框架，并引用我方已具备证据
-                content = (
-                    "澄清说明框架：\n"
-                    f"1. 已具备：{evidence_text or '企业现有资料'}\n"
-                    f"2. 尚缺/待澄清：{r.reason or '相关证明材料尚需补充'}\n"
-                    "3. 拟补充措施：我方将在答疑/补遗阶段提交上述证明材料并作书面澄清。\n"
-                    f"应答要点：{content}"
-                )
-            elif evidence_text and "我方证据" not in content:
-                content = f"{content}（我方证据：{evidence_text}）"
-            if asset_text:
-                source = "asset"
-                content += f"\n参考{asset_text}"
+    def _compute(item):
+        r, req = item
+        return r, req, _build_draft_content(r, req, answer_templates, allowed_assets, model)
+
+    workers = min(DRAFT_WORKERS, len(pending))
+    if workers <= 1:
+        computed = [_compute(item) for item in pending]
+    else:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            computed = list(pool.map(_compute, pending))
+
+    created = 0
+    sources: dict[str, int] = {}
+    for r, req, (content, source, llm_model_name) in computed:
         record_model = llm_model_name if source in ("llm", "finetune") else source
         db.add(
             BidDraft(
@@ -141,7 +170,6 @@ def _drafts_generate_locked(
                 model_name=record_model,
             )
         )
-        existing_req_ids.add(r.requirement_id)
         created += 1
         sources[source] = sources.get(source, 0) + 1
     db.commit()

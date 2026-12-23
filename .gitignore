@@ -27,6 +27,9 @@ data/eval/annotation_*.csv
 *.log
 .DS_Store
 
+# 真实招标原文与标注队列（含公告原始联系人信息，不公开入库；可在本地重建）
+data/real/
+
 # 训练产物与临时导出（体积大，不入库）
 training/output/
 training/data/cv/

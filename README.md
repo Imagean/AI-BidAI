@@ -299,3 +299,26 @@ alembic downgrade -1
 - **数据来源**：`data/eval/` 中的评测样本整理自中国政府采购网等公开招标公告，仅用于算法评测与学术研究。含公告原始联系人信息的 `data/real/`（真实招标原文与标注队列）不随仓库公开，可在本地用 `scripts/extract_real_tender_texts.py` 与 `scripts/build_tender_requirements.py` 自行重建；评测结论见 [docs/02-评测报告.md](docs/02-评测报告.md)。
 - **免责声明**：本工具生成的标书草稿、符合性自查与评分测算仅供参考，正式投标前须由人工复核，AI 不替用户编造资质、业绩或签章信息。
 - **参与贡献**：欢迎通过 Issue 模板（缺陷报告 / 功能建议）反馈，或提交 PR，详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+---
+
+## 12. Agent Skill：无界面一步到位生成标书
+
+仓库内置 [`skills/bidai-agent`](skills/bidai-agent)，让任意 AI Agent 通过 REST API 直接调用 BidAI，**无需打开网页**即可完成从招标文件到可签发标书的全流程。纯 Python 标准库实现，零额外依赖。
+
+```bash
+# 先启动服务
+python scripts/start_all.py
+
+# 一条命令跑完：登录 → 建项目 → 上传 → 解析 → 抽取 → 自查 → 草稿 → 闸门 → 签发 → 导出
+python skills/bidai-agent/scripts/bidai_client.py run \
+  --tender "/path/to/招标文件.pdf" \
+  --project-name "某某项目投标文件" \
+  --out-dir "./bidai_out"
+```
+
+产出：签发版 `.docx`、含已确认材料原件的 `.zip` 附件包，以及机器可读的 `result.json`。
+
+- **安装方式**：将 `skills/bidai-agent` 复制到 `~/.workbuddy/skills/`（WorkBuddy 用户级技能），或安装打包好的 `bidai-agent.zip`。
+- **安全边界**：Agent 不会编造报价/签章（以 `manual_todo` 清单交人工填写）；材料默认 `pending` 需人工确认；readiness `blocking` 硬拦截签发。
+- 完整接口契约见 [skills/bidai-agent/references/api_reference.md](skills/bidai-agent/references/api_reference.md)。

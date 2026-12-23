@@ -36,3 +36,6 @@ training/data/cv/
 training/*.zip
 data-platform/storage/
 /v4_judge_*.json
+
+# WorkBuddy 预览元数据
+*.miora

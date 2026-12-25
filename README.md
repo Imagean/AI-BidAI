@@ -5,7 +5,7 @@
 [![Python 3.12](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/)
 [![Vue 3](https://img.shields.io/badge/vue-3-42b883.svg)](https://vuejs.org/)
 
-覆盖「商机发现 → 投标决策 → 标书编制 → 递交前检查」全链路的 AI 招投标平台。项目定位为求职作品集 + 企业级交付标准，包含 4 个后端服务、1 个前端应用和完整的异步任务 / 评测 / 部署体系。
+覆盖「商机发现 → 投标决策 → 标书编制 → 递交前检查」全链路的 AI 招投标平台。项目定位为企业级交付标准 + 开源可复现实践，包含 4 个后端服务、1 个前端应用和完整的异步任务 / 评测 / 部署体系。
 
 ![智标 BidAI 工作台首页](docs/images/home.png)
 
@@ -93,7 +93,7 @@ AI招投标助手/
 ├── web/                # Vue3 前端
 ├── deploy/             # docker-compose 与 MySQL 初始化
 ├── scripts/            # 数据构建、评测、模型对比脚本
-├── docs/               # 领域、评测、简历叙事、对比分析
+├── docs/               # 领域、评测、技术亮点、对比分析
 ├── training/           # 微调与训练产物（不入库）
 ├── PRD.md
 └── .env.example
